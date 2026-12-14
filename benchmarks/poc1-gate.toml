@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Machine-readable Go/No-Go acceptance thresholds for PoC-1.
+
+[poc1]
+name = "Boot UKI/EROFS (monangar) and Minimalist ipisd + oquenad"
+hypotheses = ["H1", "H2"]
+
+[gates]
+boot_max_seconds = 10
+ipisd_max_rss_mib = 8
+rpc_soak_calls = 100000
+oquenad_forced_restarts = 1000
+tls_rotation_interval_seconds = 5
+tls_rotation_soak_hours = 24
+ab_rollback_boot_failures = 3
+allow_fd_or_heap_growth = false

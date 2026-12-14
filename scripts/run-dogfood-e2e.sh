@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# End-to-end 6-Cotis Dogfood MVP functional verification in QEMU/KVM + OVMF + swtpm:
+# builds Linux 6.12 KSPP kernel + static-pie musl binaries for all 7 daemons + probe +
+# persistent ext4 state partition + EROFS + dm-verity + signed UKI, verifies all 7 gRPC
+# services, Tier 1 Cotis lifecycle, Cedar/policy denials, support bundle extraction, and
+# real VM reboot persistence across restarts.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+IBITUS_OS_DIR="${IBITUS_OS_DIR:-$(cd "${REPO_ROOT}/../ibitus-os" && pwd)}"
+
+DRY_RUN=0
+HOST_PORT="${IBITUS_QEMU_HOST_PORT:-18443}"
+BOOT_TIMEOUT_SECS="${IBITUS_DOGFOOD_TIMEOUT:-40}"
+KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
+
+OUT_DIR="${REPO_ROOT}/out/dogfood"
+CACHE_DIR="${REPO_ROOT}/cache"
+PKI_DIR="${OUT_DIR}/pki"
+ROOTFS_DIR="${OUT_DIR}/rootfs"
+TPM_STATE="${OUT_DIR}/tmp-swtpm"
+SERIAL_LOG="${OUT_DIR}/dogfood-serial.log"
+BUNDLE_TAR="${OUT_DIR}/dogfood-bundle.tar"
+KERNEL_IMG="${CACHE_DIR}/vmlinuz-${KERNEL_VERSION}-ibitus"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--dry-run] [--host-port PORT] [--timeout SECS]
+
+Executes the full real-VM 6-Cotis Dogfood MVP functional and cross-reboot persistence pipeline.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --host-port)
+            HOST_PORT="$2"
+            shift 2
+            ;;
+        --timeout)
+            BOOT_TIMEOUT_SECS="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+    echo "[dry-run] Would ensure hardened Linux ${KERNEL_VERSION} kernel via scripts/build-kernel.sh"
+    echo "[dry-run] Would build static-pie musl daemons (ipisd, oquenad, pisasud, pisand, arond, ocad, ibitus-cotis-probe, maiand) + host ibctl"
+    echo "[dry-run] Would stage zero-shell EROFS + dm-verity + signed UKI + formatted ext4 GPT partition 6 (state)"
+    echo "[dry-run] Would boot QEMU/KVM + OVMF + swtpm on port ${HOST_PORT}, exercise all 7 gRPC services, reboot host via ibctl node reboot, and prove persistent state survives"
+    exit 0
+fi
+
+if [ ! -d "${IBITUS_OS_DIR}" ]; then
+    echo "ERROR: ibitus-os workspace not found at ${IBITUS_OS_DIR}" >&2
+    exit 1
+fi
+
+for req in cargo musl-gcc openssl file python3 tar; do
+    if ! command -v "${req}" >/dev/null 2>&1; then
+        echo "ERROR: missing required tool '${req}'" >&2
+        exit 1
+    fi
+done
+
+QEMU_PID=""
+cleanup() {
+    set +e
+    if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+        kill "${QEMU_PID}" 2>/dev/null
+        wait "${QEMU_PID}" 2>/dev/null || true
+    fi
+    if [ -f "${TPM_STATE}/swtpm.pid" ]; then
+        swtpm_pid="$(cat "${TPM_STATE}/swtpm.pid" 2>/dev/null || true)"
+        if [ -n "${swtpm_pid}" ] && kill -0 "${swtpm_pid}" 2>/dev/null; then
+            kill "${swtpm_pid}" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup EXIT
+
+echo "==> Step 1/7: Ensuring hardened Linux ${KERNEL_VERSION} kernel is ready"
+"${SCRIPT_DIR}/build-kernel.sh" --out "${KERNEL_IMG}"
+
+echo "==> Step 2/7: Compiling all 7 static-pie musl guest binaries + ibitus-cotis-probe + host ibctl"
+(
+    cd "${IBITUS_OS_DIR}"
+    CC_x86_64_unknown_linux_musl=musl-gcc \
+        cargo build --release --locked --target x86_64-unknown-linux-musl \
+        -p ipisd -p oquenad -p pisasud -p pisand -p arond -p ocad -p maiand
+    cargo build --release --locked -p ibctl
+)
+
+MUSL_DIR="${IBITUS_OS_DIR}/target/x86_64-unknown-linux-musl/release"
+IBCTL_BIN="${IBITUS_OS_DIR}/target/release/ibctl"
+
+GUEST_BINS=(
+    ipisd
+    oquenad
+    pisasud
+    pisand
+    arond
+    ocad
+    ibitus-cotis-probe
+    maiand
+)
+
+for bin in "${GUEST_BINS[@]}"; do
+    bin_path="${MUSL_DIR}/${bin}"
+    info_line="$(file -b "${bin_path}")"
+    echo "  binary: ${bin} -> ${info_line}"
+    if [[ "${info_line}" != *"static"* ]]; then
+        echo "ERROR: expected static ELF for ${bin_path}, got: ${info_line}" >&2
+        exit 1
+    fi
+done
+
+echo "==> Step 3/7: Generating ephemeral PQ/ECDSA mTLS PKI and UEFI signing cert"
+rm -rf "${PKI_DIR}" "${OUT_DIR}"
+mkdir -p "${PKI_DIR}" "${OUT_DIR}"
+chmod 700 "${PKI_DIR}"
+
+cat > "${PKI_DIR}/server.ext" <<'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1,URI:spiffe://ibitus.internal/system/oquenad
+EOF
+
+cat > "${PKI_DIR}/operator.ext" <<'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectAltName = URI:spiffe://ibitus.internal/role/operator/dogfood
+EOF
+
+cat > "${PKI_DIR}/untrusted.ext" <<'EOF'
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectAltName = URI:spiffe://ibitus.internal/workload/untrusted
+EOF
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${PKI_DIR}/ca.key" 2>/dev/null
+openssl req -new -x509 -sha256 -days 7 -key "${PKI_DIR}/ca.key" \
+    -subj "/CN=IbitusOS Dogfood Ephemeral Root CA" \
+    -out "${PKI_DIR}/ca.pem" \
+    -addext "basicConstraints = critical, CA:TRUE" \
+    -addext "keyUsage = critical, keyCertSign, cRLSign"
+
+sign_leaf() {
+    local name="$1"
+    local subj="$2"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${PKI_DIR}/${name}.key" 2>/dev/null
+    openssl req -new -key "${PKI_DIR}/${name}.key" -subj "${subj}" -out "${PKI_DIR}/${name}.csr"
+    openssl x509 -req -sha256 -days 7 \
+        -in "${PKI_DIR}/${name}.csr" \
+        -CA "${PKI_DIR}/ca.pem" -CAkey "${PKI_DIR}/ca.key" -CAcreateserial \
+        -extfile "${PKI_DIR}/${name}.ext" \
+        -out "${PKI_DIR}/${name}.pem" 2>/dev/null
+}
+
+sign_leaf "server" "/CN=oquenad.ibitus.internal"
+sign_leaf "operator" "/CN=operator-dogfood.ibitus.internal"
+sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
+
+openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 7 \
+    -keyout "${PKI_DIR}/uefi-dev.key" \
+    -out "${PKI_DIR}/uefi-dev.crt" \
+    -subj "/CN=IbitusOS Dogfood UEFI Ephemeral Signer" 2>/dev/null
+
+echo "==> Step 4/7: Staging zero-shell 6-Cotis rootfs and formatting ext4 state disk"
+rm -rf "${ROOTFS_DIR}"
+mkdir -p \
+    "${ROOTFS_DIR}/usr/libexec/ibitus" \
+    "${ROOTFS_DIR}/usr/lib/ibitus/certs" \
+    "${ROOTFS_DIR}/etc/ibitus" \
+    "${ROOTFS_DIR}/var/lib/ibitus" \
+    "${ROOTFS_DIR}/proc" \
+    "${ROOTFS_DIR}/sys" \
+    "${ROOTFS_DIR}/dev" \
+    "${ROOTFS_DIR}/run" \
+    "${ROOTFS_DIR}/etc" \
+    "${ROOTFS_DIR}/tmp"
+
+for bin in "${GUEST_BINS[@]}"; do
+    install -m 0755 "${MUSL_DIR}/${bin}" "${ROOTFS_DIR}/usr/libexec/ibitus/${bin}"
+done
+
+install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
+install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
+install -m 0600 "${PKI_DIR}/server.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.key"
+
+cat > "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" <<'EOF'
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 1
+
+[[cotes]]
+name = "arond"
+exec_path = "/usr/libexec/ibitus/arond"
+args = [
+    "--uds", "/run/ibitus/arond.sock",
+    "--tpmrm", "/dev/tpmrm0",
+    "--ca-cert", "/usr/lib/ibitus/certs/ca.pem",
+    "--state-dir", "/var/lib/ibitus",
+    "--trust-domain", "ibitus.internal",
+    "--node-id", "ibitus-dogfood-vm",
+]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+
+[[cotes]]
+name = "pisasud"
+exec_path = "/usr/libexec/ibitus/pisasud"
+args = [
+    "--uds", "/run/ibitus/pisasud.sock",
+    "--state-dir", "/var/lib/ibitus",
+    "--os-version", "0.1.0",
+    "--verity-root-hash", "dm-verity-root-a",
+]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+
+[[cotes]]
+name = "pisand"
+exec_path = "/usr/libexec/ibitus/pisand"
+args = [
+    "--uds", "/run/ibitus/pisand.sock",
+    "--state-dir", "/var/lib/ibitus",
+]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+
+[[cotes]]
+name = "ocad"
+exec_path = "/usr/libexec/ibitus/ocad"
+args = [
+    "--uds", "/run/ibitus/ocad.sock",
+    "--state-dir", "/var/lib/ibitus",
+    "--cgroup-root", "/sys/fs/cgroup",
+    "--audit-log", "/run/ibitus/audit-events.jsonl",
+]
+memory_max_bytes = 134217728
+pids_max = 128
+restart_on_failure = true
+
+[[cotes]]
+name = "maiand"
+exec_path = "/usr/libexec/ibitus/maiand"
+args = [
+    "--uds", "/run/ibitus/maiand.sock",
+    "--audit-log", "/run/ibitus/audit-events.jsonl",
+    "--kmsg-path", "/dev/kmsg",
+]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+
+[[cotes]]
+name = "oquenad"
+exec_path = "/usr/libexec/ibitus/oquenad"
+args = [
+    "--listen", "0.0.0.0:7443",
+    "--uds", "/run/ibitus/oquenad.sock",
+    "--ca-cert", "/usr/lib/ibitus/certs/ca.pem",
+    "--server-cert", "/usr/lib/ibitus/certs/server.pem",
+    "--server-key", "/usr/lib/ibitus/certs/server.key",
+    "--wal-path", "/var/lib/ibitus/tecus/oquenad.jsonl",
+    "--node-id", "ibitus-dogfood-vm",
+    "--trust-domain", "ibitus.internal",
+    "--pisasud-uds", "/run/ibitus/pisasud.sock",
+    "--pisand-uds", "/run/ibitus/pisand.sock",
+    "--arond-uds", "/run/ibitus/arond.sock",
+    "--ocad-uds", "/run/ibitus/ocad.sock",
+    "--maiand-uds", "/run/ibitus/maiand.sock",
+    "--audit-log", "/run/ibitus/audit-events.jsonl",
+    "--allow-host-reboot",
+]
+memory_max_bytes = 134217728
+pids_max = 128
+restart_on_failure = true
+EOF
+
+"${MUSL_DIR}/ipisd" --manifest "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" --dry-run
+
+"${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
+"${SCRIPT_DIR}/build-uki-disk.sh" \
+    --format-state \
+    --kernel "${KERNEL_IMG}" \
+    --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
+    --verity "${OUT_DIR}/ibitus-rootfs.verity" \
+    --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
+    --uefi-key "${PKI_DIR}/uefi-dev.key" \
+    --uefi-cert "${PKI_DIR}/uefi-dev.crt" \
+    --out-dir "${OUT_DIR}"
+
+echo "==> Step 5/7: Booting 6-Cotis IbitusOS in QEMU/KVM + OVMF + swtpm"
+rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
+t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+
+"${SCRIPT_DIR}/run-qemu-poc1.sh" \
+    --allow-reboot \
+    --disk "${OUT_DIR}/ibitus-disk.img" \
+    --host-port "${HOST_PORT}" \
+    --tpm-state "${TPM_STATE}" \
+    >"${SERIAL_LOG}" 2>&1 &
+QEMU_PID=$!
+
+ENDPOINT="https://127.0.0.1:${HOST_PORT}"
+run_ibctl_op() {
+    "${IBCTL_BIN}" \
+        --endpoint "${ENDPOINT}" \
+        --server-name localhost \
+        --ca-cert "${PKI_DIR}/ca.pem" \
+        --client-cert "${PKI_DIR}/operator.pem" \
+        --client-key "${PKI_DIR}/operator.key" \
+        "$@"
+}
+
+wait_for_api() {
+    local start_ts deadline info
+    start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+    deadline="$(python3 -c "print(${start_ts} + ${BOOT_TIMEOUT_SECS})")"
+    while true; do
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            echo "ERROR: QEMU exited unexpectedly. Serial log:" >&2
+            cat "${SERIAL_LOG}" >&2 || true
+            exit 1
+        fi
+        if info="$(run_ibctl_op --output json node info 2>/dev/null)"; then
+            echo "${info}"
+            return 0
+        fi
+        if python3 -c "import time, sys; sys.exit(0 if time.monotonic() < ${deadline} else 1)"; then
+            sleep 0.2
+        else
+            echo "ERROR: Timed out waiting for oquenad mTLS endpoint. Serial log:" >&2
+            cat "${SERIAL_LOG}" >&2 || true
+            exit 1
+        fi
+    done
+}
+
+node_info_json="$(wait_for_api)"
+t_boot="$(python3 -c "import time; print(f'{time.monotonic() - ${t0}:.3f}')")"
+
+# Allow brief settle for all 6 System Cotes sockets to bind cleanly.
+cotes_json=""
+for _ in $(seq 1 25); do
+    cotes_json="$(run_ibctl_op --output json node system-cotes 2>/dev/null || true)"
+    if python3 - "$cotes_json" <<'PY' 2>/dev/null
+import json, sys
+rows = json.loads(sys.argv[1])
+assert len(rows) == 6
+assert all(r["running"] and r["pid"] > 1 for r in rows)
+PY
+    then
+        break
+    fi
+    sleep 0.2
+done
+
+echo "==> Step 6/7: Exercising all 7 gRPC services, Tier 1 Cotis isolation, negative guards & bundle"
+node_health_json="$(run_ibctl_op --output json node health)"
+aron_status_json="$(run_ibctl_op --output json aron status)"
+aron_clock_json="$(run_ibctl_op --output json aron clock)"
+aron_bundle_json="$(run_ibctl_op --output json aron bundle)"
+aron_jwt_json="$(run_ibctl_op --output json aron mint-jwt --audience dogfood-check --subject-cotis-id probe-01)"
+pisan_ifaces_json="$(run_ibctl_op --output json pisan interfaces)"
+pisan_mesh_json="$(run_ibctl_op --output json pisan mesh)"
+pisan_stats_json="$(run_ibctl_op --output json pisan stats)"
+storage_status_json="$(run_ibctl_op --output json storage status)"
+storage_create_json="$(run_ibctl_op --output json storage create-volume --name dogfood-vol --size-bytes 1048576)"
+storage_vols_json="$(run_ibctl_op --output json storage volumes)"
+
+# Tier 1 isolated workload lifecycle (allocate -> start -> list -> freeze -> thaw -> hotplug -> stop -> free).
+cotis_alloc_json="$(run_ibctl_op --output json cotis allocate --id probe-01 --tier oci --trusted --image local://probe --cmd /usr/libexec/ibitus/ibitus-cotis-probe)"
+cotis_start_json="$(run_ibctl_op --output json cotis start --id probe-01)"
+cotis_list_json="$(run_ibctl_op --output json cotis list)"
+cotis_freeze_json="$(run_ibctl_op --output json cotis freeze --id probe-01)"
+cotis_thaw_json="$(run_ibctl_op --output json cotis thaw --id probe-01)"
+cotis_hotplug_json="$(run_ibctl_op --output json cotis hotplug --id probe-01 --memory-mb 64 --pids-max 32)"
+cotis_stop_json="$(run_ibctl_op --output json cotis stop --id probe-01 --grace 1)"
+cotis_free_json="$(run_ibctl_op --output json cotis free --id probe-01)"
+
+# Negative security & guardrail checks.
+set +e
+untrusted_err="$(
+    "${IBCTL_BIN}" \
+        --endpoint "${ENDPOINT}" \
+        --server-name localhost \
+        --ca-cert "${PKI_DIR}/ca.pem" \
+        --client-cert "${PKI_DIR}/untrusted.pem" \
+        --client-key "${PKI_DIR}/untrusted.key" \
+        --output json node info 2>&1
+)"
+untrusted_rc=$?
+
+untrusted_oci_err="$(run_ibctl_op cotis allocate --id bad-untrusted --tier oci --image local://x --cmd /usr/libexec/ibitus/ibitus-cotis-probe 2>&1)"
+untrusted_oci_rc=$?
+
+io_uring_oci_err="$(run_ibctl_op cotis allocate --id bad-uring --tier oci --trusted --io-uring --image local://x --cmd /usr/libexec/ibitus/ibitus-cotis-probe 2>&1)"
+io_uring_oci_rc=$?
+
+sys_debug_err="$(run_ibctl_op cotis debug --target oquenad --image local://dbg --ttl 60 2>&1)"
+sys_debug_rc=$?
+set -e
+
+if [ "${untrusted_rc}" -eq 0 ] || [ "${untrusted_oci_rc}" -eq 0 ] || [ "${io_uring_oci_rc}" -eq 0 ] || [ "${sys_debug_rc}" -eq 0 ]; then
+    echo "ERROR: security guardrail check unexpectedly succeeded (rcs: ${untrusted_rc}, ${untrusted_oci_rc}, ${io_uring_oci_rc}, ${sys_debug_rc})" >&2
+    exit 1
+fi
+
+inspect_procs_json="$(run_ibctl_op --output json inspect processes)"
+inspect_cgroup_json="$(run_ibctl_op --output json inspect cgroup --cotis-id oquenad)"
+inspect_kmsg_json="$(run_ibctl_op --output json inspect kmsg --tail 15)"
+inspect_lsm_json="$(run_ibctl_op --output json inspect lsm)"
+bundle_meta_json="$(run_ibctl_op --output json inspect bundle --out "${BUNDLE_TAR}")"
+
+if ! grep -Fq "ibitus-bundle/processes.json" < <(tar -tf "${BUNDLE_TAR}"); then
+    echo "ERROR: support bundle missing processes.json entry" >&2
+    exit 1
+fi
+if grep -Fq "PRIVATE KEY" "${BUNDLE_TAR}"; then
+    echo "ERROR: support bundle leaked PRIVATE KEY string" >&2
+    exit 1
+fi
+
+echo "==> Step 7/7: Confirming boot health, rebooting VM via ibctl node reboot, and verifying ext4 persistence"
+confirm_boot_json="$(run_ibctl_op --output json pisasu confirm-boot --notes "dogfood-pre-reboot")"
+reboot_resp_json="$(run_ibctl_op --output json node reboot --reason "dogfood-persistence-check")"
+
+# Wait for serial log to show graceful reboot + second PID 1 boot marker!
+deadline="$(python3 -c "import time; print(time.monotonic() + ${BOOT_TIMEOUT_SECS})")"
+while true; do
+    mounts_count="$(grep -c "ipisd: mounts ready" "${SERIAL_LOG}" 2>/dev/null || true)"
+    if [ "${mounts_count}" -ge 2 ]; then
+        break
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "ERROR: QEMU exited instead of rebooting. Serial log:" >&2
+        cat "${SERIAL_LOG}" >&2 || true
+        exit 1
+    fi
+    if python3 -c "import time, sys; sys.exit(0 if time.monotonic() < ${deadline} else 1)"; then
+        sleep 0.25
+    else
+        echo "ERROR: Timed out waiting for second boot after ibctl node reboot. Serial log:" >&2
+        cat "${SERIAL_LOG}" >&2 || true
+        exit 1
+    fi
+done
+
+node_after_reboot_json="$(wait_for_api)"
+storage_after_reboot_json="$(run_ibctl_op --output json storage volumes)"
+pisasu_after_reboot_json="$(run_ibctl_op --output json pisasu status)"
+
+export DF_BOOT_SECS="${t_boot}"
+export DF_NODE_INFO="${node_info_json}"
+export DF_HEALTH="${node_health_json}"
+export DF_COTES="${cotes_json}"
+export DF_ARON_STATUS="${aron_status_json}"
+export DF_ARON_CLOCK="${aron_clock_json}"
+export DF_ARON_BUNDLE="${aron_bundle_json}"
+export DF_ARON_JWT="${aron_jwt_json}"
+export DF_PISAN_IFACES="${pisan_ifaces_json}"
+export DF_PISAN_MESH="${pisan_mesh_json}"
+export DF_PISAN_STATS="${pisan_stats_json}"
+export DF_STORAGE_STATUS="${storage_status_json}"
+export DF_STORAGE_CREATE="${storage_create_json}"
+export DF_STORAGE_VOLS="${storage_vols_json}"
+export DF_COTIS_ALLOC="${cotis_alloc_json}"
+export DF_COTIS_START="${cotis_start_json}"
+export DF_COTIS_LIST="${cotis_list_json}"
+export DF_COTIS_FREEZE="${cotis_freeze_json}"
+export DF_COTIS_THAW="${cotis_thaw_json}"
+export DF_COTIS_HOTPLUG="${cotis_hotplug_json}"
+export DF_COTIS_STOP="${cotis_stop_json}"
+export DF_COTIS_FREE="${cotis_free_json}"
+export DF_INSPECT_PROCS="${inspect_procs_json}"
+export DF_INSPECT_CGROUP="${inspect_cgroup_json}"
+export DF_INSPECT_KMSG="${inspect_kmsg_json}"
+export DF_INSPECT_LSM="${inspect_lsm_json}"
+export DF_BUNDLE_META="${bundle_meta_json}"
+export DF_CONFIRM="${confirm_boot_json}"
+export DF_REBOOT="${reboot_resp_json}"
+export DF_AFTER_NODE="${node_after_reboot_json}"
+export DF_AFTER_VOLS="${storage_after_reboot_json}"
+export DF_AFTER_PISASU="${pisasu_after_reboot_json}"
+
+python3 - <<'PY'
+import json, os
+
+boot_secs = float(os.environ["DF_BOOT_SECS"])
+assert boot_secs < 10.0, f"Dogfood boot >= 10s: {boot_secs:.3f}s"
+
+info = json.loads(os.environ["DF_NODE_INFO"])
+assert info["node_id"] == "ibitus-dogfood-vm", info
+assert info["tpm_ready"] is True, info
+
+health = json.loads(os.environ["DF_HEALTH"])
+assert health["dm_verity_enforced"] is True, health
+assert health["clock_synchronized"] is True, health
+rss = health["ipisd_rss_bytes"]
+assert 0 < rss < 8 * 1024 * 1024, f"ipisd RSS >= 8 MiB: {rss}"
+
+cotes = json.loads(os.environ["DF_COTES"])
+assert len(cotes) == 6, cotes
+assert all(c["running"] and c["pid"] > 1 for c in cotes), cotes
+assert len({c["pid"] for c in cotes}) == 6, cotes
+
+aron_s = json.loads(os.environ["DF_ARON_STATUS"])
+assert aron_s["tpm_resource_manager_ok"] is True, aron_s
+assert json.loads(os.environ["DF_ARON_CLOCK"])["synchronized"] is True
+assert json.loads(os.environ["DF_ARON_BUNDLE"])["authorities"] >= 1
+jwt = json.loads(os.environ["DF_ARON_JWT"])["token"]
+assert jwt.count(".") == 2, jwt
+
+ifaces = json.loads(os.environ["DF_PISAN_IFACES"])
+names = {i["name"] for i in ifaces}
+assert "lo" in names and "eth0" in names, ifaces
+_ = json.loads(os.environ["DF_PISAN_MESH"])
+_ = json.loads(os.environ["DF_PISAN_STATS"])
+
+st = json.loads(os.environ["DF_STORAGE_STATUS"])
+assert st["filesystem"] == "ext4", st
+assert st["total_bytes"] > 0, st
+assert json.loads(os.environ["DF_STORAGE_CREATE"])["volume_id"] == "dogfood-vol"
+assert any(v["volume_id"] == "dogfood-vol" for v in json.loads(os.environ["DF_STORAGE_VOLS"]))
+
+assert json.loads(os.environ["DF_COTIS_ALLOC"])["state"] == 1
+started = json.loads(os.environ["DF_COTIS_START"])
+assert started["state"] == 2 and started["pid"] > 1, started
+assert len(json.loads(os.environ["DF_COTIS_LIST"])) == 1
+assert json.loads(os.environ["DF_COTIS_FREEZE"])["state"] == 3
+assert json.loads(os.environ["DF_COTIS_THAW"])["state"] == 2
+assert json.loads(os.environ["DF_COTIS_HOTPLUG"])["pids_max"] == 32
+assert json.loads(os.environ["DF_COTIS_STOP"])["state"] == 4
+assert json.loads(os.environ["DF_COTIS_FREE"])["removed"] is True
+
+procs = json.loads(os.environ["DF_INSPECT_PROCS"])
+assert len(procs) >= 7, procs
+cg = json.loads(os.environ["DF_INSPECT_CGROUP"])
+assert cg["memory_current_bytes"] > 0, cg
+kmsg = json.loads(os.environ["DF_INSPECT_KMSG"])
+assert len(kmsg) > 0, kmsg
+lsm = json.loads(os.environ["DF_INSPECT_LSM"])
+assert len(lsm) >= 1, f"Expected Cedar/policy denial recorded in maiand LSM log, got: {lsm}"
+assert json.loads(os.environ["DF_BUNDLE_META"])["bytes"] >= 1024
+
+assert json.loads(os.environ["DF_CONFIRM"])["confirmed"] is True
+assert json.loads(os.environ["DF_REBOOT"])["accepted"] is True
+assert json.loads(os.environ["DF_AFTER_NODE"])["node_id"] == "ibitus-dogfood-vm"
+
+after_vols = json.loads(os.environ["DF_AFTER_VOLS"])
+assert any(v["volume_id"] == "dogfood-vol" for v in after_vols), after_vols
+after_pisasu = json.loads(os.environ["DF_AFTER_PISASU"])
+assert after_pisasu["boot_confirmed"] is True, after_pisasu
+
+print(
+    f"PASS [Dogfood 6-Cotis E2E]: boot={boot_secs:.3f}s (<10s), "
+    f"ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
+    f"system_cotes=6/6 running, tier1_pid={started['pid']}, "
+    f"lsm_denials={len(lsm)}, ext4_cross_reboot_persistence=VERIFIED!"
+)
+PY
+
+sleep 0.2
+for marker in \
+    "ipisd: state partition mounted (ext4)" \
+    "ipisd: started 6 System Cotes" \
+    "ipisd: executing graceful reboot" \
+    "oquenad: ready (node_id=ibitus-dogfood-vm, trust_domain=ibitus.internal)"; do
+    if ! grep -Fq "${marker}" "${SERIAL_LOG}"; then
+        echo "ERROR: missing serial marker '${marker}' in ${SERIAL_LOG}" >&2
+        cat "${SERIAL_LOG}" >&2
+        exit 1
+    fi
+done
+if grep -Fq "Kernel panic" "${SERIAL_LOG}"; then
+    echo "ERROR: Kernel panic detected in ${SERIAL_LOG}" >&2
+    cat "${SERIAL_LOG}" >&2
+    exit 1
+fi
+
+echo "PASS [Dogfood negative guardrails]: ${untrusted_err%%$'\n'*} | ${untrusted_oci_err%%$'\n'*} | ${io_uring_oci_err%%$'\n'*} | ${sys_debug_err%%$'\n'*}"
+echo "PASS: Full 6-Cotis Dogfood MVP end-to-end & reboot persistence verification succeeded!"

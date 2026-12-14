@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Bug Report
+description: Report a non-deterministic image build, kernel config omission, or QEMU harness failure.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **Monangar**! Please write bug reports in **English**.
+        If this involves a security vulnerability, stop and use **Private Vulnerability Reporting** per `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Subsystem
+      options:
+        - kernel/ (KSPP config & UKI cmdline)
+        - image/ (A/B partition layout & rootfs manifest)
+        - toolchain/ (Container image & dependency checks)
+        - scripts/ (EROFS/dm-verity builder & QEMU harness)
+        - benchmarks/ (PoC gates & empirical methodology)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Commands and environment (`SOURCE_DATE_EPOCH`, host vs container toolchain).
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Output hashes, verification errors, or QEMU boot failure logs.
+    validations:
+      required: true
+  - type: checkboxes
+    id: triage_checks
+    attributes:
+      label: Preflight Checks
+      options:
+        - label: I confirmed this is NOT an undisclosed security vulnerability (otherwise report privately per SECURITY.md).
+          required: true

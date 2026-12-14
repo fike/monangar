@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+schema_version = 1
+
+[image]
+name = "ibitus-os"
+filesystem = "erofs"
+compression = "zstd"
+block_size_bytes = 4096
+dm_verity = true
+uki_boot = true
+ab_slots = true
+forbid_suid_sgid = true
+default_source_date_epoch = 1765641600
+
+[trust]
+# Public keys verifying Bottom Turtle dual-SPIRE trust bundles (ADR-0002 / PoC-2).
+bottom_turtle_keys = [
+  "/etc/ibitus/trust/a.pem",
+  "/etc/ibitus/trust/b.pem",
+]
+
+[system_cotes]
+pid1 = "/usr/libexec/ibitus/ipisd"
+daemons = [
+  "/usr/libexec/ibitus/oquenad",
+  "/usr/libexec/ibitus/arond",
+  "/usr/libexec/ibitus/ocad",
+  "/usr/libexec/ibitus/pisand",
+  "/usr/libexec/ibitus/maiand",
+  "/usr/libexec/ibitus/pisasud",
+  "/usr/libexec/ibitus/asoium",
+]
+
+[policy]
+# Non-negotiable zero-shell / zero-SSH / zero-sudo host invariant.
+forbidden_paths = [
+  "/bin/sh",
+  "/bin/bash",
+  "/bin/ash",
+  "/bin/dash",
+  "/usr/bin/sh",
+  "/usr/bin/bash",
+  "/usr/sbin/sshd",
+  "/usr/bin/ssh",
+  "/usr/bin/sudo",
+  "/usr/bin/su",
+  "/etc/passwd",
+]

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify Kernel Config, Manifests & Scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Syntax check shell scripts
+        run: |
+          bash -n image/verify-manifest.sh \
+            toolchain/check-host-deps.sh \
+            scripts/build-erofs-verity.sh \
+            scripts/build-kernel.sh \
+            scripts/build-uki-disk.sh \
+            scripts/release-check.sh \
+            scripts/run-dogfood-e2e.sh \
+            scripts/run-qemu-poc1.sh \
+            scripts/run-poc1-functional.sh \
+            scripts/sync-agents.sh \
+            scripts/test-sync-agents.sh \
+            scripts/verify.sh
+
+      - name: Run shellcheck
+        run: |
+          shellcheck image/verify-manifest.sh \
+            toolchain/check-host-deps.sh \
+            scripts/build-erofs-verity.sh \
+            scripts/build-kernel.sh \
+            scripts/build-uki-disk.sh \
+            scripts/release-check.sh \
+            scripts/run-dogfood-e2e.sh \
+            scripts/run-qemu-poc1.sh \
+            scripts/run-poc1-functional.sh \
+            scripts/sync-agents.sh \
+            scripts/test-sync-agents.sh \
+            scripts/verify.sh
+
+      - name: Verify multi-agent harness parity
+        run: ./scripts/test-sync-agents.sh
+
+      - name: Verify kernel hardening and rootfs manifest
+        run: ./image/verify-manifest.sh
+
+      - name: Inspect toolchain dependency status
+        run: ./toolchain/check-host-deps.sh
+
+      - name: Dry-run EROFS, kernel, UKI disk, and QEMU PoC-1 / Dogfood scripts
+        run: |
+          ./scripts/build-erofs-verity.sh --dry-run
+          ./scripts/build-kernel.sh --dry-run
+          ./scripts/build-uki-disk.sh --dry-run
+          ./scripts/run-qemu-poc1.sh --dry-run
+          IBITUS_OS_DIR="$PWD" ./scripts/run-poc1-functional.sh --dry-run
+          IBITUS_OS_DIR="$PWD" ./scripts/run-dogfood-e2e.sh --dry-run

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Deterministic EROFS + dm-verity rootfs image builder (PoC-1).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
+ROOTFS_UUID="${IBITUS_EROFS_UUID:-11111111-2222-4333-8444-555555555555}"
+VERITY_SALT="${IBITUS_VERITY_SALT:-1111111122222222333333334444444455555555666666667777777788888888}"
+COMPRESSION="${IBITUS_EROFS_COMPRESSION:-zstd}"
+DRY_RUN=0
+ROOTFS_DIR=""
+OUT_DIR="${REPO_ROOT}/out"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--dry-run] [--rootfs-dir DIR] [--out-dir DIR]
+
+Builds a deterministic EROFS rootfs image and dm-verity hash tree.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --rootfs-dir)
+            ROOTFS_DIR="$2"
+            shift 2
+            ;;
+        --out-dir)
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+EROFS_IMG="${OUT_DIR}/ibitus-rootfs.erofs"
+VERITY_IMG="${OUT_DIR}/ibitus-rootfs.verity"
+HASH_FILE="${OUT_DIR}/ibitus-rootfs.roothash"
+VERITY_ENV="${OUT_DIR}/ibitus-rootfs.verity.env"
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+    echo "[dry-run] SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+    echo "[dry-run] Would validate zero SUID/SGID and zero forbidden shells in rootfs"
+    echo "[dry-run] Would execute: mkfs.erofs -z ${COMPRESSION} --all-root -T ${SOURCE_DATE_EPOCH} -U ${ROOTFS_UUID} ${EROFS_IMG} <rootfs_dir>"
+    echo "[dry-run] Would execute: veritysetup format --data-block-size=4096 --hash-block-size=4096 --hash=sha256 --uuid=${ROOTFS_UUID} --salt=${VERITY_SALT} ${EROFS_IMG} ${VERITY_IMG} -> ${HASH_FILE}, ${VERITY_ENV}"
+    echo "[dry-run] Would verify integrity with: veritysetup verify ${EROFS_IMG} ${VERITY_IMG} <root_hash>"
+    exit 0
+fi
+
+if [ -z "${ROOTFS_DIR}" ] || [ ! -d "${ROOTFS_DIR}" ]; then
+    echo "ERROR: --rootfs-dir must point to an existing staged rootfs directory" >&2
+    exit 1
+fi
+
+for req in mkfs.erofs veritysetup; do
+    if ! command -v "${req}" >/dev/null 2>&1; then
+        echo "ERROR: missing required tool '${req}' (build with toolchain/Dockerfile)" >&2
+        exit 1
+    fi
+done
+
+# Enforce zero SUID/SGID and zero shell/SSH binaries prior to packing EROFS.
+suid_hit="$(find "${ROOTFS_DIR}" -perm /6000 -print -quit)"
+if [ -n "${suid_hit}" ]; then
+    echo "ERROR: SUID/SGID bit detected in staged rootfs ${ROOTFS_DIR}: ${suid_hit}" >&2
+    exit 1
+fi
+for forbidden in bin/sh bin/bash bin/ash bin/dash usr/bin/sh usr/bin/bash usr/sbin/sshd usr/bin/ssh usr/bin/sudo usr/bin/su etc/passwd; do
+    if [ -e "${ROOTFS_DIR}/${forbidden}" ]; then
+        echo "ERROR: forbidden binary or file '${forbidden}' found in staged rootfs" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${OUT_DIR}"
+mkfs.erofs -z "${COMPRESSION}" --all-root -T "${SOURCE_DATE_EPOCH}" -U "${ROOTFS_UUID}" "${EROFS_IMG}" "${ROOTFS_DIR}"
+
+verity_out="$(
+    veritysetup format \
+        --data-block-size=4096 \
+        --hash-block-size=4096 \
+        --hash=sha256 \
+        --uuid="${ROOTFS_UUID}" \
+        --salt="${VERITY_SALT}" \
+        "${EROFS_IMG}" "${VERITY_IMG}"
+)"
+printf '%s\n' "${verity_out}"
+
+data_blocks="$(printf '%s\n' "${verity_out}" | awk '/^Data blocks:/ {print $3}')"
+root_hash="$(printf '%s\n' "${verity_out}" | awk '/^Root hash:/ {print $3}')"
+if [ -z "${data_blocks}" ] || [ -z "${root_hash}" ]; then
+    echo "ERROR: failed to parse veritysetup metadata" >&2
+    exit 1
+fi
+num_sectors=$((data_blocks * 8))
+
+printf '%s\n' "${root_hash}" > "${HASH_FILE}"
+cat > "${VERITY_ENV}" <<EOF
+DATA_BLOCKS=${data_blocks}
+NUM_SECTORS=${num_sectors}
+ROOT_HASH=${root_hash}
+SALT=${VERITY_SALT}
+HASH_START_BLOCK=1
+EOF
+
+veritysetup verify "${EROFS_IMG}" "${VERITY_IMG}" "${root_hash}"
+echo "Built deterministic EROFS + dm-verity root hash: ${root_hash} (data_blocks=${data_blocks}, sectors=${num_sectors})"

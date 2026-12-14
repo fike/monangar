@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# GPT partition layout for IbitusOS A/B immutable slots + TPM-sealed encrypted state.
+label: gpt
+unit: sectors
+
+# 1. EFI System Partition (holds signed UKI Slot A / Slot B + boot attempt counters)
+size=512M, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="ESP"
+
+# 2. Slot A immutable EROFS rootfs + dm-verity hash tree
+size=2048M, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="root-a"
+size=64M,   type=2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5, name="verity-a"
+
+# 3. Slot B immutable EROFS rootfs + dm-verity hash tree
+size=2048M, type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name="root-b"
+size=64M,   type=2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5, name="verity-b"
+
+# 4. Persistent encrypted state partition (LUKS2 + TPM 2.0 PCR policy)
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="state"

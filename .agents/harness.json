@@ -1,0 +1,7 @@
+{
+  "repo": "monangar",
+  "scoped_rule_path": "kernel/AGENTS.md",
+  "cursor_rule_file": ".cursor/rules/kernel-and-images.mdc",
+  "cursor_rule_glob": "kernel/*,image/*,toolchain/*,scripts/*.sh,benchmarks/*",
+  "cursor_rule_desc": "Monangar KSPP kernel, EROFS/dm-verity determinism, and benchmark rules"
+}

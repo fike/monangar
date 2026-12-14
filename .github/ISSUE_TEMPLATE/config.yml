@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/fike/monangar/security/advisories/new
+    about: Please DO NOT report security vulnerabilities in public issues. Report them privately via GitHub Security Advisories per SECURITY.md.
+  - name: Architecture & Threat Model (Quatiara)
+    url: https://github.com/fike/quatiara/tree/main/docs
+    about: Review Quatiara ADRs and Threat Model before modifying kernel or rootfs invariants.

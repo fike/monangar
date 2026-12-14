@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+# Build artifacts & immutable image outputs
+/cache/
+/out/
+/build/
+/*.img
+/*.erofs
+/*.verity
+/*.uki
+/*.efi
+*.sarif
+*.sarif.tmp
+.uirapia-advisories.json
+/.sumex-data*/
+
+# Ephemeral test TPM / QEMU state
+/tmp-swtpm/
+*.qcow2
+*.fd
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/settings.json

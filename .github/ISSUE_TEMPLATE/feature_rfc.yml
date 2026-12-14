@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Feature or Benchmark Proposal
+description: Propose a new image target, PoC harness stage, or benchmark extension.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe image changes, reproducibility guarantees, and PoC/benchmark criteria concisely in **English**.
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & PoC Target
+      description: Explain which PoC (PoC-1..5) or roadmap phase this supports.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Implementation & Determinism Impact
+      description: Detail script flags, kernel config flags, or QEMU/TPM requirements.
+    validations:
+      required: true
