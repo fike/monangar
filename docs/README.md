@@ -6,6 +6,8 @@
 
 See the unified guides and acceptance matrices on the [IbitusOS Documentation Portal](https://fike.github.io/ibitus-os/docs/tutorials/quickstart-poc1.html) (or in the sibling checkout at [`quickstart-poc1.md`](../../ibitus-os/docs/tutorials/quickstart-poc1.md), [`reproducible-uki-erofs-images.md`](../../ibitus-os/docs/how-to/reproducible-uki-erofs-images.md), and [`poc-gates-and-status.md`](../../ibitus-os/docs/reference/poc-gates-and-status.md)).
 
+![IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout](./assets/boot-chain-immutable-ab.svg)
+
 ## Script Inventory
 
 | Script | Dry-Run Support | Purpose |
