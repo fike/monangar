@@ -7,15 +7,19 @@ tools=(
     rustc
     cargo
     protoc
+    gpgv
     mkfs.erofs
     veritysetup
     ukify
     sbsign
+    sbattach
+    sbverify
     qemu-system-x86_64
     swtpm
     sfdisk
     mcopy
     mkfs.vfat
+    mkfs.ext4
     openssl
     musl-gcc
     shellcheck

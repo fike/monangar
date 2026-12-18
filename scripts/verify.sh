@@ -137,8 +137,8 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./scripts/build-kernel.sh --dry-run
   ./scripts/build-uki-disk.sh --dry-run
   ./scripts/run-qemu-poc1.sh --dry-run
-  ./scripts/run-poc1-functional.sh --dry-run
-  ./scripts/run-dogfood-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
 fi
 
 if [[ "$REPO_ID" == "ibitus-os" ]]; then

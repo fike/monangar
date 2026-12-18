@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end PoC-1 functional test: builds Linux 6.12 KSPP kernel + static musl binaries +
-# EROFS + dm-verity + signed UKI + GPT A/B disk, boots in QEMU/KVM + OVMF + swtpm,
-# and verifies ibctl <-> oquenad PQ-mTLS + Cedar authorization + PoC-1 gates.
+# EROFS + dm-verity + signed UKI + GPT A/B disk, boots in QEMU/KVM + OVMF Secure Boot + swtpm,
+# and verifies ibctl <-> oquenad PQ-mTLS + Cedar authorization + Secure Boot + negative verity fail-closed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-IBITUS_OS_DIR="${IBITUS_OS_DIR:-$(cd "${REPO_ROOT}/../ibitus-os" && pwd)}"
+IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 
 DRY_RUN=0
 HOST_PORT="${IBITUS_QEMU_HOST_PORT:-17443}"
@@ -20,14 +20,26 @@ PKI_DIR="${OUT_DIR}/poc1-pki"
 ROOTFS_DIR="${OUT_DIR}/rootfs"
 TPM_STATE="${OUT_DIR}/tmp-swtpm"
 SERIAL_LOG="${OUT_DIR}/poc1-serial.log"
+CORRUPT_DISK="${OUT_DIR}/ibitus-disk-corrupt.img"
+CORRUPT_TPM_STATE="${OUT_DIR}/tmp-swtpm-corrupt"
+CORRUPT_SERIAL_LOG="${OUT_DIR}/poc1-corrupt-serial.log"
 KERNEL_IMG="${CACHE_DIR}/vmlinuz-${KERNEL_VERSION}-ibitus"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--host-port PORT] [--timeout SECS]
 
-Executes the full real-VM PoC-1 functional verification pipeline.
+Executes the full real-VM PoC-1 functional verification pipeline (including UEFI Secure Boot
+and negative dm-verity block-corruption fail-closed E2E).
 EOF
+}
+
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "ERROR: $1 requires a non-empty argument" >&2
+        usage >&2
+        exit 2
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -37,10 +49,12 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --host-port)
+            require_arg "$@"
             HOST_PORT="$2"
             shift 2
             ;;
         --timeout)
+            require_arg "$@"
             BOOT_TIMEOUT_SECS="$2"
             shift 2
             ;;
@@ -56,11 +70,20 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || [ "${HOST_PORT}" -lt 1 ] || [ "${HOST_PORT}" -gt 65535 ]; then
+    echo "ERROR: --host-port must be 1..=65535, got '${HOST_PORT}'" >&2
+    exit 2
+fi
+if ! [[ "${BOOT_TIMEOUT_SECS}" =~ ^[0-9]+$ ]] || [ "${BOOT_TIMEOUT_SECS}" -lt 1 ]; then
+    echo "ERROR: --timeout must be >= 1 integer seconds, got '${BOOT_TIMEOUT_SECS}'" >&2
+    exit 2
+fi
+
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would build Linux ${KERNEL_VERSION} KSPP kernel via scripts/build-kernel.sh"
     echo "[dry-run] Would cross-compile static ipisd & oquenad (x86_64-unknown-linux-musl) and host ibctl in ${IBITUS_OS_DIR}"
-    echo "[dry-run] Would generate ephemeral PoC-1 PKI + stage zero-shell rootfs + run build-erofs-verity.sh & build-uki-disk.sh"
-    echo "[dry-run] Would boot QEMU/KVM + OVMF + swtpm TPM 2.0 on port ${HOST_PORT} and verify all PoC-1 mTLS/Cedar/RSS/boot gates"
+    echo "[dry-run] Would generate ephemeral PoC-1 PKI + Secure Boot UKI + stage zero-shell rootfs + run build-erofs-verity.sh & build-uki-disk.sh"
+    echo "[dry-run] Would boot QEMU/KVM + OVMF Secure Boot + swtpm TPM 2.0 on port ${HOST_PORT}, verify PoC-1 gates + secure_boot_enabled=True, and verify corrupted dm-verity fails closed"
     exit 0
 fi
 
@@ -69,7 +92,7 @@ if [ ! -d "${IBITUS_OS_DIR}" ]; then
     exit 1
 fi
 
-for req in cargo musl-gcc openssl file python3; do
+for req in cargo musl-gcc openssl file python3 sfdisk; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: missing required tool '${req}'" >&2
         exit 1
@@ -77,18 +100,28 @@ for req in cargo musl-gcc openssl file python3; do
 done
 
 QEMU_PID=""
-cleanup() {
-    set +e
-    if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
-        kill "${QEMU_PID}" 2>/dev/null
-        wait "${QEMU_PID}" 2>/dev/null || true
-    fi
-    if [ -f "${TPM_STATE}/swtpm.pid" ]; then
-        swtpm_pid="$(cat "${TPM_STATE}/swtpm.pid" 2>/dev/null || true)"
-        if [ -n "${swtpm_pid}" ] && kill -0 "${swtpm_pid}" 2>/dev/null; then
-            kill "${swtpm_pid}" 2>/dev/null || true
+CORRUPT_QEMU_PID=""
+stop_pid_file() {
+    local pid_file="$1"
+    if [ -f "${pid_file}" ]; then
+        local pid
+        pid="$(cat "${pid_file}" 2>/dev/null || true)"
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+            kill "${pid}" 2>/dev/null || true
         fi
     fi
+}
+cleanup() {
+    set +e
+    for p in "${QEMU_PID}" "${CORRUPT_QEMU_PID}"; do
+        if [ -n "${p}" ] && kill -0 "${p}" 2>/dev/null; then
+            kill "${p}" 2>/dev/null || true
+            wait "${p}" 2>/dev/null || true
+        fi
+    done
+    stop_pid_file "${TPM_STATE}/swtpm.pid"
+    stop_pid_file "${CORRUPT_TPM_STATE}/swtpm.pid"
+    rm -rf "${CORRUPT_DISK}" "${CORRUPT_TPM_STATE}"
 }
 trap cleanup EXIT
 
@@ -116,7 +149,7 @@ for static_bin in "${IPISD_BIN}" "${OQUENAD_BIN}"; do
     fi
 done
 
-echo "==> Step 3/6: Generating ephemeral PoC-1 mTLS PKI and UEFI signing cert"
+echo "==> Step 3/6: Generating ephemeral PoC-1 mTLS PKI and loading UEFI Secure Boot signer"
 rm -rf "${PKI_DIR}"
 mkdir -p "${PKI_DIR}"
 chmod 700 "${PKI_DIR}"
@@ -171,10 +204,22 @@ sign_leaf "server" "/CN=oquenad.ibitus.internal"
 sign_leaf "operator" "/CN=operator-poc1.ibitus.internal"
 sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
 
-openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 7 \
-    -keyout "${PKI_DIR}/uefi-dev.key" \
-    -out "${PKI_DIR}/uefi-dev.crt" \
-    -subj "/CN=IbitusOS PoC-1 UEFI Ephemeral Signer" 2>/dev/null
+UEFI_SB_KEY="${PKI_DIR}/uefi-sb.key"
+UEFI_SB_CERT="${PKI_DIR}/uefi-sb.crt"
+if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
+    cp -f "${IBITUS_UEFI_KEY}" "${UEFI_SB_KEY}"
+    cp -f "${IBITUS_UEFI_CERT}" "${UEFI_SB_CERT}"
+else
+    SNAKEOIL_KEY="/usr/share/ovmf/PkKek-1-snakeoil.key"
+    SNAKEOIL_CERT="/usr/share/ovmf/PkKek-1-snakeoil.pem"
+    if [ ! -f "${SNAKEOIL_KEY}" ] || [ ! -f "${SNAKEOIL_CERT}" ]; then
+        echo "ERROR: OVMF snakeoil Secure Boot keypair not found (${SNAKEOIL_KEY}, ${SNAKEOIL_CERT})" >&2
+        exit 1
+    fi
+    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${UEFI_SB_KEY}"
+    cp -f "${SNAKEOIL_CERT}" "${UEFI_SB_CERT}"
+fi
+chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/6: Staging zero-shell rootfs and building EROFS + dm-verity + signed UKI disk"
 rm -rf "${ROOTFS_DIR}"
@@ -226,15 +271,16 @@ EOF
     --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
     --verity "${OUT_DIR}/ibitus-rootfs.verity" \
     --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
-    --uefi-key "${PKI_DIR}/uefi-dev.key" \
-    --uefi-cert "${PKI_DIR}/uefi-dev.crt" \
+    --uefi-key "${UEFI_SB_KEY}" \
+    --uefi-cert "${UEFI_SB_CERT}" \
     --out-dir "${OUT_DIR}"
 
-echo "==> Step 5/6: Booting IbitusOS in QEMU/KVM + OVMF + swtpm TPM 2.0 (serial -> ${SERIAL_LOG})"
+echo "==> Step 5/6: Booting IbitusOS in QEMU/KVM + OVMF Secure Boot + swtpm TPM 2.0 (serial -> ${SERIAL_LOG})"
 rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
 t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
 
 "${SCRIPT_DIR}/run-qemu-poc1.sh" \
+    --reset-vars \
     --disk "${OUT_DIR}/ibitus-disk.img" \
     --host-port "${HOST_PORT}" \
     --tpm-state "${TPM_STATE}" \
@@ -252,7 +298,7 @@ run_ibctl_op() {
         "$@"
 }
 
-deadline="$(python3 -c "print(${t0} + ${BOOT_TIMEOUT_SECS})")"
+deadline="$(python3 -c 'import sys; print(float(sys.argv[1]) + float(sys.argv[2]))' "${t0}" "${BOOT_TIMEOUT_SECS}")"
 node_info_json=""
 while true; do
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -262,11 +308,11 @@ while true; do
     fi
 
     if node_info_json="$(run_ibctl_op --output json node info 2>/dev/null)"; then
-        t_boot="$(python3 -c "import time; print(f'{time.monotonic() - ${t0}:.3f}')")"
+        t_boot="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
         break
     fi
 
-    if python3 -c "import time, sys; sys.exit(0 if time.monotonic() < ${deadline} else 1)"; then
+    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
         sleep 0.2
     else
         echo "ERROR: Timed out after ${BOOT_TIMEOUT_SECS}s waiting for oquenad mTLS endpoint. Serial log:" >&2
@@ -323,6 +369,7 @@ assert info["node_id"] == "ibitus-poc1-vm", info
 assert info["kernel_release"].startswith("6.12."), info
 assert info["architecture"] == "x86_64", info
 assert info["tpm_ready"] is True, info
+assert info["secure_boot_enabled"] is True, info
 
 health = json.loads(os.environ["POC1_NODE_HEALTH"])
 assert health["dm_verity_enforced"] is True, health
@@ -348,6 +395,7 @@ assert after["boot_confirmed"] is True, after
 print(
     f"PASS [PoC-1 JSON gates]: boot={boot_secs:.3f}s (<10s), "
     f"kernel={info['kernel_release']}, tpm_ready={info['tpm_ready']}, "
+    f"secure_boot_enabled={info['secure_boot_enabled']}, "
     f"dm_verity_enforced={health['dm_verity_enforced']}, "
     f"ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
     f"oquenad_pid={oquenad_rows[0]['pid']}, saga_id={confirm['saga_id']}"
@@ -358,6 +406,7 @@ PY
 sleep 0.2
 for marker in \
     "ipisd: mounts ready" \
+    "ipisd: efivarfs mounted (ro)" \
     "ipisd: sysctls enforced" \
     "ipisd: cgroup v2 init.scope ready" \
     "ipisd: started 1 System Cotes" \
@@ -374,6 +423,69 @@ if grep -Fq "Kernel panic" "${SERIAL_LOG}"; then
     exit 1
 fi
 
+# Cleanly stop happy-path QEMU + swtpm before running negative dm-verity corruption test.
+if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+fi
+QEMU_PID=""
+stop_pid_file "${TPM_STATE}/swtpm.pid"
+
+echo "==> Negative E2E: corrupting 1 byte in root-a EROFS block to verify dm-verity restart_on_corruption"
+rm -rf "${CORRUPT_DISK}" "${CORRUPT_TPM_STATE}" "${CORRUPT_SERIAL_LOG}"
+cp --sparse=always "${OUT_DIR}/ibitus-disk.img" "${CORRUPT_DISK}"
+
+sfdisk --json "${CORRUPT_DISK}" | python3 -c '
+import json, sys
+disk_path = sys.argv[1]
+data = json.load(sys.stdin)
+parts = {p["name"]: p for p in data["partitiontable"]["partitions"] if "name" in p}
+root_a_start = int(parts["root-a"]["start"])
+target_offset = (root_a_start * 512) + 4096
+with open(disk_path, "r+b") as fh:
+    fh.seek(target_offset)
+    orig = fh.read(1)
+    assert len(orig) == 1
+    fh.seek(target_offset)
+    fh.write(bytes([orig[0] ^ 0xFF]))
+print(f"Corrupted 1 byte at offset {target_offset} (root-a start sector={root_a_start} + 4096 B)")
+' "${CORRUPT_DISK}"
+
+"${SCRIPT_DIR}/run-qemu-poc1.sh" \
+    --reset-vars \
+    --disk "${CORRUPT_DISK}" \
+    --host-port "${HOST_PORT}" \
+    --tpm-state "${CORRUPT_TPM_STATE}" \
+    >"${CORRUPT_SERIAL_LOG}" 2>&1 &
+CORRUPT_QEMU_PID=$!
+
+corrupt_deadline="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "${BOOT_TIMEOUT_SECS}")"
+while kill -0 "${CORRUPT_QEMU_PID}" 2>/dev/null; do
+    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${corrupt_deadline}"; then
+        sleep 0.2
+    else
+        echo "ERROR: corrupted dm-verity VM stayed alive past ${BOOT_TIMEOUT_SECS}s instead of failing closed. Serial log:" >&2
+        cat "${CORRUPT_SERIAL_LOG}" >&2 || true
+        exit 1
+    fi
+done
+wait "${CORRUPT_QEMU_PID}" || true
+CORRUPT_QEMU_PID=""
+stop_pid_file "${CORRUPT_TPM_STATE}/swtpm.pid"
+
+if grep -Fq "oquenad: ready" "${CORRUPT_SERIAL_LOG}"; then
+    echo "ERROR: corrupted dm-verity VM unexpectedly reached oquenad ready state!" >&2
+    cat "${CORRUPT_SERIAL_LOG}" >&2
+    exit 1
+fi
+if ! grep -qiE 'verity|corrupt|restart|unable to mount root' "${CORRUPT_SERIAL_LOG}"; then
+    echo "ERROR: corrupted dm-verity serial log missing expected failure diagnostic:" >&2
+    cat "${CORRUPT_SERIAL_LOG}" >&2
+    exit 1
+fi
+rm -rf "${CORRUPT_DISK}" "${CORRUPT_TPM_STATE}"
+
 echo "PASS [PoC-1 negative authz]: untrusted SPIFFE ID denied -> ${untrusted_err}"
-echo "PASS [PoC-1 serial log]: clean PID 1 + oquenad boot with zero kernel panics."
+echo "PASS [PoC-1 negative dm-verity]: tampered root-a block aborted/restarted fail-closed without reaching userspace!"
+echo "PASS [PoC-1 serial log]: clean PID 1 + efivarfs(ro) + oquenad boot with zero kernel panics."
 echo "PASS: Full PoC-1 end-to-end functional test succeeded!"
