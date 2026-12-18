@@ -1,19 +1,37 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# QEMU + OVMF (UEFI) + swtpm (TPM 2.0) harness for PoC-1 boot and A/B rollback tests.
+# QEMU + OVMF (UEFI Secure Boot) + swtpm (TPM 2.0) harness for PoC-1 boot and A/B rollback tests.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 DRY_RUN=0
+ALLOW_REBOOT=0
+RESET_VARS=0
 DISK_IMG="${REPO_ROOT}/out/ibitus-disk.img"
-OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
-OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}"
+OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
 TPM_STATE="${IBITUS_TPM_STATE:-${REPO_ROOT}/tmp-swtpm}"
 MEMORY_MB="${IBITUS_QEMU_MEMORY_MB:-2048}"
 CPUS="${IBITUS_QEMU_CPUS:-2}"
 HOST_PORT="${IBITUS_QEMU_HOST_PORT:-17443}"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [--dry-run] [--disk PATH] [--host-port PORT] [--tpm-state DIR] [--ovmf-code PATH] [--ovmf-vars-template PATH] [--allow-reboot] [--reset-vars]
+
+Boots an IbitusOS GPT A/B disk image in QEMU/KVM + OVMF Secure Boot + swtpm TPM 2.0.
+EOF
+}
+
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "ERROR: $1 requires a non-empty argument" >&2
+        usage >&2
+        exit 2
+    fi
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -22,26 +40,54 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --disk)
+            require_arg "$@"
             DISK_IMG="$2"
             shift 2
             ;;
         --host-port)
+            require_arg "$@"
             HOST_PORT="$2"
             shift 2
             ;;
         --tpm-state)
+            require_arg "$@"
             TPM_STATE="$2"
             shift 2
             ;;
+        --ovmf-code)
+            require_arg "$@"
+            OVMF_CODE="$2"
+            shift 2
+            ;;
+        --ovmf-vars-template)
+            require_arg "$@"
+            OVMF_VARS_TEMPLATE="$2"
+            shift 2
+            ;;
         --allow-reboot)
+            ALLOW_REBOOT=1
             shift
+            ;;
+        --reset-vars)
+            RESET_VARS=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         *)
             echo "Unknown option: $1" >&2
+            usage >&2
             exit 2
             ;;
     esac
 done
+
+if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || [ "${HOST_PORT}" -lt 1 ] || [ "${HOST_PORT}" -gt 65535 ]; then
+    echo "ERROR: --host-port must be 1..=65535, got '${HOST_PORT}'" >&2
+    exit 2
+fi
 
 TPM_SOCK="${TPM_STATE}/swtpm-sock"
 OVMF_VARS_RUN="${TPM_STATE}/OVMF_VARS.fd"
@@ -63,6 +109,9 @@ qemu_cmd=(
     -tpmdev "emulator,id=tpm0,chardev=chrtpm"
     -device "tpm-crb,tpmdev=tpm0"
 )
+if [ "${ALLOW_REBOOT}" -eq 0 ]; then
+    qemu_cmd+=(-no-reboot)
+fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] swtpm socket --tpm2 --tpmstate dir=${TPM_STATE} --ctrl type=unixio,path=${TPM_SOCK},terminate --pid file=${TPM_STATE}/swtpm.pid"
@@ -87,7 +136,33 @@ if [ ! -f "${OVMF_CODE}" ] || [ ! -f "${OVMF_VARS_TEMPLATE}" ]; then
 fi
 
 mkdir -p "${TPM_STATE}"
-cp -f "${OVMF_VARS_TEMPLATE}" "${OVMF_VARS_RUN}"
-chmod u+w "${OVMF_VARS_RUN}"
+if [ ! -f "${OVMF_VARS_RUN}" ] || [ "${RESET_VARS}" -eq 1 ]; then
+    cp -f "${OVMF_VARS_TEMPLATE}" "${OVMF_VARS_RUN}"
+    chmod u+w "${OVMF_VARS_RUN}"
+fi
+
+QEMU_CHILD_PID=""
+# shellcheck disable=SC2329
+cleanup() {
+    set +e
+    if [ -n "${QEMU_CHILD_PID}" ] && kill -0 "${QEMU_CHILD_PID}" 2>/dev/null; then
+        kill "${QEMU_CHILD_PID}" 2>/dev/null || true
+        wait "${QEMU_CHILD_PID}" 2>/dev/null || true
+    fi
+    if [ -f "${TPM_STATE}/swtpm.pid" ]; then
+        swtpm_pid="$(cat "${TPM_STATE}/swtpm.pid" 2>/dev/null || true)"
+        if [ -n "${swtpm_pid}" ] && kill -0 "${swtpm_pid}" 2>/dev/null; then
+            kill "${swtpm_pid}" 2>/dev/null || true
+        fi
+    fi
+}
+trap cleanup EXIT INT TERM
+
 swtpm socket --tpm2 --tpmstate "dir=${TPM_STATE}" --ctrl "type=unixio,path=${TPM_SOCK},terminate" --pid "file=${TPM_STATE}/swtpm.pid" --daemon
-exec "${qemu_cmd[@]}"
+"${qemu_cmd[@]}" &
+QEMU_CHILD_PID=$!
+set +e
+wait "${QEMU_CHILD_PID}"
+rc=$?
+QEMU_CHILD_PID=""
+exit "${rc}"

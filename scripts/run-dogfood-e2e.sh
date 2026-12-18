@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-IBITUS_OS_DIR="${IBITUS_OS_DIR:-$(cd "${REPO_ROOT}/../ibitus-os" && pwd)}"
+IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 
 DRY_RUN=0
 HOST_PORT="${IBITUS_QEMU_HOST_PORT:-18443}"
@@ -33,6 +33,14 @@ Executes the full real-VM 6-Cotis Dogfood MVP functional and cross-reboot persis
 EOF
 }
 
+require_arg() {
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "ERROR: $1 requires a non-empty argument" >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --dry-run)
@@ -40,10 +48,12 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --host-port)
+            require_arg "$@"
             HOST_PORT="$2"
             shift 2
             ;;
         --timeout)
+            require_arg "$@"
             BOOT_TIMEOUT_SECS="$2"
             shift 2
             ;;
@@ -58,6 +68,15 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || [ "${HOST_PORT}" -lt 1 ] || [ "${HOST_PORT}" -gt 65535 ]; then
+    echo "ERROR: --host-port must be 1..=65535, got '${HOST_PORT}'" >&2
+    exit 2
+fi
+if ! [[ "${BOOT_TIMEOUT_SECS}" =~ ^[0-9]+$ ]] || [ "${BOOT_TIMEOUT_SECS}" -lt 1 ]; then
+    echo "ERROR: --timeout must be >= 1 integer seconds, got '${BOOT_TIMEOUT_SECS}'" >&2
+    exit 2
+fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would ensure hardened Linux ${KERNEL_VERSION} kernel via scripts/build-kernel.sh"
@@ -180,10 +199,22 @@ sign_leaf "server" "/CN=oquenad.ibitus.internal"
 sign_leaf "operator" "/CN=operator-dogfood.ibitus.internal"
 sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
 
-openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 7 \
-    -keyout "${PKI_DIR}/uefi-dev.key" \
-    -out "${PKI_DIR}/uefi-dev.crt" \
-    -subj "/CN=IbitusOS Dogfood UEFI Ephemeral Signer" 2>/dev/null
+UEFI_SB_KEY="${PKI_DIR}/uefi-sb.key"
+UEFI_SB_CERT="${PKI_DIR}/uefi-sb.crt"
+if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
+    cp -f "${IBITUS_UEFI_KEY}" "${UEFI_SB_KEY}"
+    cp -f "${IBITUS_UEFI_CERT}" "${UEFI_SB_CERT}"
+else
+    SNAKEOIL_KEY="/usr/share/ovmf/PkKek-1-snakeoil.key"
+    SNAKEOIL_CERT="/usr/share/ovmf/PkKek-1-snakeoil.pem"
+    if [ ! -f "${SNAKEOIL_KEY}" ] || [ ! -f "${SNAKEOIL_CERT}" ]; then
+        echo "ERROR: OVMF snakeoil Secure Boot keypair not found (${SNAKEOIL_KEY}, ${SNAKEOIL_CERT})" >&2
+        exit 1
+    fi
+    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${UEFI_SB_KEY}"
+    cp -f "${SNAKEOIL_CERT}" "${UEFI_SB_CERT}"
+fi
+chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/7: Staging zero-shell 6-Cotis rootfs and formatting ext4 state disk"
 rm -rf "${ROOTFS_DIR}"
@@ -309,16 +340,17 @@ EOF
     --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
     --verity "${OUT_DIR}/ibitus-rootfs.verity" \
     --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
-    --uefi-key "${PKI_DIR}/uefi-dev.key" \
-    --uefi-cert "${PKI_DIR}/uefi-dev.crt" \
+    --uefi-key "${UEFI_SB_KEY}" \
+    --uefi-cert "${UEFI_SB_CERT}" \
     --out-dir "${OUT_DIR}"
 
-echo "==> Step 5/7: Booting 6-Cotis IbitusOS in QEMU/KVM + OVMF + swtpm"
+echo "==> Step 5/7: Booting 6-Cotis IbitusOS in QEMU/KVM + OVMF Secure Boot + swtpm"
 rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
 t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
 
 "${SCRIPT_DIR}/run-qemu-poc1.sh" \
     --allow-reboot \
+    --reset-vars \
     --disk "${OUT_DIR}/ibitus-disk.img" \
     --host-port "${HOST_PORT}" \
     --tpm-state "${TPM_STATE}" \
@@ -339,7 +371,7 @@ run_ibctl_op() {
 wait_for_api() {
     local start_ts deadline info
     start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
-    deadline="$(python3 -c "print(${start_ts} + ${BOOT_TIMEOUT_SECS})")"
+    deadline="$(python3 -c 'import sys; print(float(sys.argv[1]) + float(sys.argv[2]))' "${start_ts}" "${BOOT_TIMEOUT_SECS}")"
     while true; do
         if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
             echo "ERROR: QEMU exited unexpectedly. Serial log:" >&2
@@ -350,7 +382,7 @@ wait_for_api() {
             echo "${info}"
             return 0
         fi
-        if python3 -c "import time, sys; sys.exit(0 if time.monotonic() < ${deadline} else 1)"; then
+        if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
             sleep 0.2
         else
             echo "ERROR: Timed out waiting for oquenad mTLS endpoint. Serial log:" >&2
@@ -361,23 +393,30 @@ wait_for_api() {
 }
 
 node_info_json="$(wait_for_api)"
-t_boot="$(python3 -c "import time; print(f'{time.monotonic() - ${t0}:.3f}')")"
+t_boot="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
 
-# Allow brief settle for all 6 System Cotes sockets to bind cleanly.
-cotes_json=""
-for _ in $(seq 1 25); do
-    cotes_json="$(run_ibctl_op --output json node system-cotes 2>/dev/null || true)"
-    if python3 - "$cotes_json" <<'PY' 2>/dev/null
+wait_for_cotes() {
+    local rows=""
+    for _ in $(seq 1 75); do
+        rows="$(run_ibctl_op --output json node system-cotes 2>/dev/null || true)"
+        if python3 - "$rows" <<'PY' 2>/dev/null
 import json, sys
 rows = json.loads(sys.argv[1])
 assert len(rows) == 6
 assert all(r["running"] and r["pid"] > 1 for r in rows)
 PY
-    then
-        break
-    fi
-    sleep 0.2
-done
+        then
+            echo "${rows}"
+            return 0
+        fi
+        sleep 0.2
+    done
+    echo "ERROR: timed out waiting for all 6 System Cotes. Last rows: ${rows}" >&2
+    return 1
+}
+
+# Allow brief settle for all 6 System Cotes sockets to bind cleanly.
+cotes_json="$(wait_for_cotes)"
 
 echo "==> Step 6/7: Exercising all 7 gRPC services, Tier 1 Cotis isolation, negative guards & bundle"
 node_health_json="$(run_ibctl_op --output json node health)"
@@ -450,7 +489,7 @@ confirm_boot_json="$(run_ibctl_op --output json pisasu confirm-boot --notes "dog
 reboot_resp_json="$(run_ibctl_op --output json node reboot --reason "dogfood-persistence-check")"
 
 # Wait for serial log to show graceful reboot + second PID 1 boot marker!
-deadline="$(python3 -c "import time; print(time.monotonic() + ${BOOT_TIMEOUT_SECS})")"
+deadline="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "${BOOT_TIMEOUT_SECS}")"
 while true; do
     mounts_count="$(grep -c "ipisd: mounts ready" "${SERIAL_LOG}" 2>/dev/null || true)"
     if [ "${mounts_count}" -ge 2 ]; then
@@ -461,7 +500,7 @@ while true; do
         cat "${SERIAL_LOG}" >&2 || true
         exit 1
     fi
-    if python3 -c "import time, sys; sys.exit(0 if time.monotonic() < ${deadline} else 1)"; then
+    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
         sleep 0.25
     else
         echo "ERROR: Timed out waiting for second boot after ibctl node reboot. Serial log:" >&2
@@ -471,7 +510,18 @@ while true; do
 done
 
 node_after_reboot_json="$(wait_for_api)"
-storage_after_reboot_json="$(run_ibctl_op --output json storage volumes)"
+wait_for_cotes >/dev/null
+storage_after_reboot_json=""
+for _ in $(seq 1 75); do
+    if storage_after_reboot_json="$(run_ibctl_op --output json storage volumes 2>/dev/null)"; then
+        break
+    fi
+    sleep 0.2
+done
+if [ -z "${storage_after_reboot_json}" ]; then
+    echo "ERROR: timed out waiting for pisasud.sock / storage volumes after reboot" >&2
+    exit 1
+fi
 pisasu_after_reboot_json="$(run_ibctl_op --output json pisasu status)"
 
 export DF_BOOT_SECS="${t_boot}"
@@ -516,6 +566,7 @@ assert boot_secs < 10.0, f"Dogfood boot >= 10s: {boot_secs:.3f}s"
 info = json.loads(os.environ["DF_NODE_INFO"])
 assert info["node_id"] == "ibitus-dogfood-vm", info
 assert info["tpm_ready"] is True, info
+assert info["secure_boot_enabled"] is True, info
 
 health = json.loads(os.environ["DF_HEALTH"])
 assert health["dm_verity_enforced"] is True, health
@@ -569,7 +620,9 @@ assert json.loads(os.environ["DF_BUNDLE_META"])["bytes"] >= 1024
 
 assert json.loads(os.environ["DF_CONFIRM"])["confirmed"] is True
 assert json.loads(os.environ["DF_REBOOT"])["accepted"] is True
-assert json.loads(os.environ["DF_AFTER_NODE"])["node_id"] == "ibitus-dogfood-vm"
+after_node = json.loads(os.environ["DF_AFTER_NODE"])
+assert after_node["node_id"] == "ibitus-dogfood-vm", after_node
+assert after_node["secure_boot_enabled"] is True, after_node
 
 after_vols = json.loads(os.environ["DF_AFTER_VOLS"])
 assert any(v["volume_id"] == "dogfood-vol" for v in after_vols), after_vols
