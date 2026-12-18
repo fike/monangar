@@ -74,6 +74,7 @@ required_kconfig_lines = [
     "CONFIG_BPF_LSM=y",
     "CONFIG_BPF_SYSCALL=y",
     "CONFIG_CGROUP_BPF=y",
+    "CONFIG_CFS_BANDWIDTH=y",
     "CONFIG_FUSE_FS=y",
     "CONFIG_VSOCKETS=y",
     "CONFIG_EFIVAR_FS=y",
