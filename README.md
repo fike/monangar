@@ -9,6 +9,10 @@
 
 ---
 
+## Measured Immutable Boot Flow
+
+![IbitusOS Measured Immutable Boot Chain and 5 GiB GPT A/B Layout](./docs/assets/boot-chain-immutable-ab.svg)
+
 ## Verified PoC-1 Capabilities
 
 - **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, `# CONFIG_CGROUP_V1 is not set`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121`.
