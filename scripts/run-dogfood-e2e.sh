@@ -602,14 +602,14 @@ assert st["total_bytes"] > 0, st
 assert json.loads(os.environ["DF_STORAGE_CREATE"])["volume_id"] == "dogfood-vol"
 assert any(v["volume_id"] == "dogfood-vol" for v in json.loads(os.environ["DF_STORAGE_VOLS"]))
 
-assert json.loads(os.environ["DF_COTIS_ALLOC"])["state"] == 1
+assert json.loads(os.environ["DF_COTIS_ALLOC"])["state"] == "ALLOCATED"
 started = json.loads(os.environ["DF_COTIS_START"])
-assert started["state"] == 2 and started["pid"] > 1, started
+assert started["state"] == "RUNNING" and started["pid"] > 1, started
 assert len(json.loads(os.environ["DF_COTIS_LIST"])) == 1
-assert json.loads(os.environ["DF_COTIS_FREEZE"])["state"] == 3
-assert json.loads(os.environ["DF_COTIS_THAW"])["state"] == 2
+assert json.loads(os.environ["DF_COTIS_FREEZE"])["state"] == "FROZEN"
+assert json.loads(os.environ["DF_COTIS_THAW"])["state"] == "RUNNING"
 assert json.loads(os.environ["DF_COTIS_HOTPLUG"])["pids_max"] == 32
-assert json.loads(os.environ["DF_COTIS_STOP"])["state"] == 4
+assert json.loads(os.environ["DF_COTIS_STOP"])["state"] == "STOPPED"
 assert json.loads(os.environ["DF_COTIS_FREE"])["removed"] is True
 
 procs = json.loads(os.environ["DF_INSPECT_PROCS"])
