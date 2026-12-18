@@ -19,7 +19,7 @@ license: Apache-2.0
 
 2. **Verify Runnable Commands & Measured Results:**
    - Every shell snippet in `README.md` or `docs/README.md` must match real script flags and deterministic `SOURCE_DATE_EPOCH` defaults.
-   - Distinguish **PoC-1 Verified** QEMU/KVM results (`6.182 s`, `0.79 MiB` `ipisd` RSS, Linux `6.12.121`) from **PoC-2..5 Planned** gates.
+   - Distinguish **Verified** QEMU/KVM results (`6.211 s` / `0.75 MiB` `ipisd` RSS PoC-1; `6.163 s` / `0.79 MiB` `ipisd` RSS 6-Cotis Dogfood E2E; Linux `6.12.121`) from remaining **Planned / In Progress** PoC-1..5 gates.
 
 3. **Keep Cross-Repo Links Synchronized:**
    - Ensure `README.md` and `docs/README.md` accurately link to `../ibitus-os/docs/how-to/reproducible-uki-erofs-images.md` and `../ibitus-os/docs/reference/poc-gates-and-status.md`.
