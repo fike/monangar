@@ -245,6 +245,8 @@ schema_version = 1
 [[cotes]]
 name = "arond"
 exec_path = "/usr/libexec/ibitus/arond"
+# v0.1.0 Dogfood VM uses QEMU -rtc base=utc until ntpd-rs lands in fike/monangar#6 (v0.2.0);
+# oquenad runs as UID 0 when forwarding delegated MintJwtSvid calls.
 args = [
     "--uds", "/run/ibitus/arond.sock",
     "--tpmrm", "/dev/tpmrm0",
@@ -252,6 +254,8 @@ args = [
     "--state-dir", "/var/lib/ibitus",
     "--trust-domain", "ibitus.internal",
     "--node-id", "ibitus-dogfood-vm",
+    "--gateway-peer-uid", "0",
+    "--allow-unsynced-rtc",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
@@ -639,6 +643,7 @@ PY
 
 sleep 0.2
 for marker in \
+    "ipisd: efivarfs mounted (ro)" \
     "ipisd: state partition mounted (ext4)" \
     "ipisd: started 6 System Cotes" \
     "ipisd: executing graceful reboot" \
