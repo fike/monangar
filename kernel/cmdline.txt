@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: Apache-2.0
 # Immutable UKI .cmdline section (measured into TPM PCR 11/12; external edits ignored under Secure Boot).
-quiet lockdown=integrity lsm=landlock,lockdown,yama,bpf sysctl.kernel.io_uring_disabled=2 cgroup_no_v1=all ro
+quiet lockdown=integrity lsm=landlock,lockdown,yama,bpf sysctl.kernel.io_uring_disabled=2 cgroup_no_v1=all page_alloc.shuffle=1 vsyscall=none ro
