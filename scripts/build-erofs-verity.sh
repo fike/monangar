@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Deterministic EROFS + dm-verity rootfs image builder (PoC-1).
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -96,27 +97,32 @@ for req in mkfs.erofs veritysetup python3 awk; do
     fi
 done
 
-# Enforce zero SUID/SGID, zero forbidden shells/SSH/sudo (including symlinks),
-# zero broken/escaping symlinks, and zero POSIX file capabilities (security.capability).
-python3 - "${ROOTFS_DIR}" <<'PY'
+# Enforce manifest forbidden paths, banned shell/interpreter basenames, zero private keys,
+# zero group/world-writable modes (umask determinism), zero SUID/SGID, zero broken/escaping
+# symlinks, and zero POSIX file capabilities (security.capability).
+python3 - "${ROOTFS_DIR}" "${REPO_ROOT}/image/rootfs-manifest.toml" <<'PY'
 import os
+import re
 import stat
 import sys
+import tomllib
 
 rootfs = os.path.realpath(sys.argv[1])
-forbidden = (
-    "bin/sh",
-    "bin/bash",
-    "bin/ash",
-    "bin/dash",
-    "usr/bin/sh",
-    "usr/bin/bash",
-    "usr/sbin/sshd",
-    "usr/bin/ssh",
-    "usr/bin/sudo",
-    "usr/bin/su",
-    "etc/passwd",
-)
+manifest_path = sys.argv[2]
+
+with open(manifest_path, "rb") as fh:
+    manifest = tomllib.load(fh)
+forbidden = [p.lstrip("/") for p in manifest.get("policy", {}).get("forbidden_paths", [])]
+if not forbidden:
+    print(f"ERROR: empty policy.forbidden_paths in {manifest_path}", file=sys.stderr)
+    raise SystemExit(1)
+
+banned_basenames = {
+    "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
+    "busybox", "toybox", "env", "sshd", "ssh", "sudo", "su", "doas",
+    "python", "python3", "perl", "ruby", "nc", "ncat", "socat",
+}
+private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 for rel in forbidden:
     candidate = os.path.join(rootfs, rel)
@@ -147,9 +153,27 @@ def resolve_in_rootfs(link_path: str) -> str:
 
 def audit_entry(path: str) -> None:
     st = os.lstat(path)
+    base = os.path.basename(path)
+    if path != rootfs and base.lower() in banned_basenames:
+        print(f"ERROR: banned shell/interpreter basename '{base}' detected in staged rootfs: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    if path != rootfs and base.lower().endswith(".key"):
+        print(f"ERROR: forbidden private key file '{base}' detected in immutable rootfs: {path}", file=sys.stderr)
+        raise SystemExit(1)
     if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
         print(f"ERROR: SUID/SGID bit detected in staged rootfs {rootfs}: {path}", file=sys.stderr)
         raise SystemExit(1)
+    if not stat.S_ISLNK(st.st_mode) and (st.st_mode & 0o022):
+        print(
+            f"ERROR: group/world-writable mode {oct(stat.S_IMODE(st.st_mode))} detected in staged rootfs: {path}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if stat.S_ISREG(st.st_mode) and st.st_size <= 1024 * 1024:
+        with open(path, "rb") as fh:
+            if private_key_re.search(fh.read()):
+                print(f"ERROR: PEM PRIVATE KEY material detected in immutable rootfs: {path}", file=sys.stderr)
+                raise SystemExit(1)
     if stat.S_ISLNK(st.st_mode):
         resolved = resolve_in_rootfs(path)
         if not resolved or not os.path.lexists(resolved):

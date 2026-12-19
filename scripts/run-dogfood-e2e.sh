@@ -6,6 +6,7 @@
 # services, Tier 1 Cotis lifecycle, Cedar/policy denials, support bundle extraction, and
 # real VM reboot persistence across restarts.
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -217,18 +218,17 @@ fi
 chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/7: Staging zero-shell 6-Cotis rootfs and formatting ext4 state disk"
-rm -rf "${ROOTFS_DIR}"
+rm -rf "${ROOTFS_DIR}" "${OUT_DIR}/state-seed-input"
 mkdir -p \
     "${ROOTFS_DIR}/usr/libexec/ibitus" \
     "${ROOTFS_DIR}/usr/lib/ibitus/certs" \
-    "${ROOTFS_DIR}/etc/ibitus" \
     "${ROOTFS_DIR}/var/lib/ibitus" \
     "${ROOTFS_DIR}/proc" \
     "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" \
     "${ROOTFS_DIR}/run" \
-    "${ROOTFS_DIR}/etc" \
-    "${ROOTFS_DIR}/tmp"
+    "${ROOTFS_DIR}/tmp" \
+    "${OUT_DIR}/state-seed-input/oquenad"
 
 for bin in "${GUEST_BINS[@]}"; do
     install -m 0755 "${MUSL_DIR}/${bin}" "${ROOTFS_DIR}/usr/libexec/ibitus/${bin}"
@@ -236,110 +236,158 @@ done
 
 install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
 install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
-install -m 0600 "${PKI_DIR}/server.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.key"
+# Private keys never enter immutable EROFS; seed exclusively onto ext4 state partition.
+chmod 0700 "${OUT_DIR}/state-seed-input/oquenad"
+install -m 0600 "${PKI_DIR}/server.key" "${OUT_DIR}/state-seed-input/oquenad/server.key"
 
-cat > "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" <<'EOF'
+cat > "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" <<'EOF'
 # SPDX-License-Identifier: Apache-2.0
 schema_version = 1
 
 [[cotes]]
 name = "arond"
 exec_path = "/usr/libexec/ibitus/arond"
-# v0.1.0 Dogfood VM uses QEMU -rtc base=utc until ntpd-rs lands in fike/monangar#6 (v0.2.0);
-# oquenad runs as UID 0 when forwarding delegated MintJwtSvid calls.
+# v0.2.0 Dogfood VM uses QEMU -rtc base=utc until ntpd-rs lands in fike/monangar#6.
+# Real TPM 2.0 PCR sealing is enforced (no --allow-software-key-custody).
 args = [
-    "--uds", "/run/ibitus/arond.sock",
+    "--uds", "/run/ibitus/arond/arond.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
     "--tpmrm", "/dev/tpmrm0",
     "--ca-cert", "/usr/lib/ibitus/certs/ca.pem",
     "--state-dir", "/var/lib/ibitus",
     "--trust-domain", "ibitus.internal",
     "--node-id", "ibitus-dogfood-vm",
-    "--gateway-peer-uid", "0",
+    "--gateway-peer-uid", "1001",
     "--allow-unsynced-rtc",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
 restart_on_failure = true
+uid = 1002
+gid = 1002
+supplementary_gids = [1000, 1010]
+capabilities = []
 
 [[cotes]]
 name = "pisasud"
 exec_path = "/usr/libexec/ibitus/pisasud"
 args = [
-    "--uds", "/run/ibitus/pisasud.sock",
+    "--uds", "/run/ibitus/pisasud/pisasud.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
     "--state-dir", "/var/lib/ibitus",
-    "--os-version", "0.1.0",
-    "--verity-root-hash", "dm-verity-root-a",
+    "--os-version", "0.2.0",
+    "--verity-root-hash", "auto",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
 restart_on_failure = true
+uid = 1003
+gid = 1003
+supplementary_gids = [1000, 1010]
+capabilities = []
 
 [[cotes]]
 name = "pisand"
 exec_path = "/usr/libexec/ibitus/pisand"
 args = [
-    "--uds", "/run/ibitus/pisand.sock",
+    "--uds", "/run/ibitus/pisand/pisand.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
     "--state-dir", "/var/lib/ibitus",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
 restart_on_failure = true
+uid = 1004
+gid = 1004
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_NET_ADMIN"]
 
 [[cotes]]
 name = "ocad"
 exec_path = "/usr/libexec/ibitus/ocad"
 args = [
-    "--uds", "/run/ibitus/ocad.sock",
+    "--uds", "/run/ibitus/ocad/ocad.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
     "--state-dir", "/var/lib/ibitus",
     "--cgroup-root", "/sys/fs/cgroup",
-    "--audit-log", "/run/ibitus/audit-events.jsonl",
+    "--audit-log", "/run/ibitus/audit/events.jsonl",
 ]
 memory_max_bytes = 134217728
 pids_max = 128
 restart_on_failure = true
+uid = 1006
+gid = 1006
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP"]
 
 [[cotes]]
 name = "maiand"
 exec_path = "/usr/libexec/ibitus/maiand"
 args = [
-    "--uds", "/run/ibitus/maiand.sock",
-    "--audit-log", "/run/ibitus/audit-events.jsonl",
+    "--uds", "/run/ibitus/maiand/maiand.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
+    "--audit-log", "/run/ibitus/audit/events.jsonl",
     "--kmsg-path", "/dev/kmsg",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
 restart_on_failure = true
+uid = 1005
+gid = 1005
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_SYSLOG"]
 
 [[cotes]]
 name = "oquenad"
 exec_path = "/usr/libexec/ibitus/oquenad"
 args = [
     "--listen", "0.0.0.0:7443",
-    "--uds", "/run/ibitus/oquenad.sock",
+    "--uds", "/run/ibitus/oquenad/oquenad.sock",
+    "--socket-mode", "0660",
     "--ca-cert", "/usr/lib/ibitus/certs/ca.pem",
     "--server-cert", "/usr/lib/ibitus/certs/server.pem",
-    "--server-key", "/usr/lib/ibitus/certs/server.key",
+    "--server-key", "/var/lib/ibitus/oquenad/server.key",
     "--wal-path", "/var/lib/ibitus/tecus/oquenad.jsonl",
     "--node-id", "ibitus-dogfood-vm",
     "--trust-domain", "ibitus.internal",
-    "--pisasud-uds", "/run/ibitus/pisasud.sock",
-    "--pisand-uds", "/run/ibitus/pisand.sock",
-    "--arond-uds", "/run/ibitus/arond.sock",
-    "--ocad-uds", "/run/ibitus/ocad.sock",
-    "--maiand-uds", "/run/ibitus/maiand.sock",
-    "--audit-log", "/run/ibitus/audit-events.jsonl",
+    "--pisasud-uds", "/run/ibitus/pisasud/pisasud.sock",
+    "--pisand-uds", "/run/ibitus/pisand/pisand.sock",
+    "--arond-uds", "/run/ibitus/arond/arond.sock",
+    "--ocad-uds", "/run/ibitus/ocad/ocad.sock",
+    "--maiand-uds", "/run/ibitus/maiand/maiand.sock",
+    "--audit-log", "/run/ibitus/audit/events.jsonl",
+    "--power-request-path", "/run/ibitus/power/power.request",
+    "--require-pq", "true",
     "--allow-host-reboot",
 ]
 memory_max_bytes = 134217728
 pids_max = 128
 restart_on_failure = true
+uid = 1001
+gid = 1001
+supplementary_gids = [1000, 1010]
+capabilities = []
 EOF
 
-"${MUSL_DIR}/ipisd" --manifest "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" --dry-run
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml"
+chmod -R go-w "${ROOTFS_DIR}"
+
+"${MUSL_DIR}/ipisd" --manifest "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" --dry-run
 
 "${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
 "${SCRIPT_DIR}/build-uki-disk.sh" \
     --format-state \
+    --state-seed-dir "${OUT_DIR}/state-seed-input" \
     --kernel "${KERNEL_IMG}" \
     --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
     --verity "${OUT_DIR}/ibitus-rootfs.verity" \
@@ -527,6 +575,8 @@ if [ -z "${storage_after_reboot_json}" ]; then
     exit 1
 fi
 pisasu_after_reboot_json="$(run_ibctl_op --output json pisasu status)"
+aron_jwt_after_reboot_json="$(run_ibctl_op --output json aron mint-jwt --audience post-reboot --subject-cotis-id probe-01)"
+EXPECTED_ROOT_HASH="$(tr -d '[:space:]' < "${OUT_DIR}/ibitus-rootfs.roothash")"
 
 export DF_BOOT_SECS="${t_boot}"
 export DF_NODE_INFO="${node_info_json}"
@@ -560,6 +610,8 @@ export DF_REBOOT="${reboot_resp_json}"
 export DF_AFTER_NODE="${node_after_reboot_json}"
 export DF_AFTER_VOLS="${storage_after_reboot_json}"
 export DF_AFTER_PISASU="${pisasu_after_reboot_json}"
+export DF_AFTER_JWT="${aron_jwt_after_reboot_json}"
+export DF_EXPECTED_ROOT_HASH="${EXPECTED_ROOT_HASH}"
 
 python3 - <<'PY'
 import json, os
@@ -632,14 +684,70 @@ after_vols = json.loads(os.environ["DF_AFTER_VOLS"])
 assert any(v["volume_id"] == "dogfood-vol" for v in after_vols), after_vols
 after_pisasu = json.loads(os.environ["DF_AFTER_PISASU"])
 assert after_pisasu["boot_confirmed"] is True, after_pisasu
+expected_hash = os.environ["DF_EXPECTED_ROOT_HASH"].lower()
+active_slots = [
+    s for s in after_pisasu.get("slots", [])
+    if s.get("active") is True and s.get("slot") == after_pisasu.get("active_slot")
+]
+assert len(active_slots) == 1, f"expected 1 active slot, got: {after_pisasu}"
+actual_hash = active_slots[0].get("verity_root_hash", "").lower()
+assert len(expected_hash) == 64 and actual_hash == expected_hash, (
+    f"verity root hash mismatch: expected={expected_hash}, got={after_pisasu}"
+)
+after_jwt = json.loads(os.environ["DF_AFTER_JWT"])["token"]
+assert after_jwt.count(".") == 2, after_jwt
 
 print(
     f"PASS [Dogfood 6-Cotis E2E]: boot={boot_secs:.3f}s (<10s), "
     f"ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
-    f"system_cotes=6/6 running, tier1_pid={started['pid']}, "
-    f"lsm_denials={len(lsm)}, ext4_cross_reboot_persistence=VERIFIED!"
+    f"system_cotes=6/6 non-root running, tier1_pid={started['pid']}, "
+    f"lsm_denials={len(lsm)}, verity_hash_exact=VERIFIED, "
+    f"tpm_unseal_post_reboot=VERIFIED, ext4_cross_reboot_persistence=VERIFIED!"
 )
 PY
+
+# Stop QEMU cleanly and inspect ext4 state partition offline via debugfs.
+if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+fi
+QEMU_PID=""
+
+STATE_DUMP="${OUT_DIR}/state-post-reboot.ext4"
+read -r state_start state_sectors < <(
+    sfdisk --json "${OUT_DIR}/ibitus-disk.img" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+parts = {p["name"]: p for p in data["partitiontable"]["partitions"] if "name" in p}
+p = parts["state"]
+print(p["start"], p["size"])
+'
+)
+ext4_sectors=$((128 * 1024 * 1024 / 512))
+if [ "${state_sectors}" -lt "${ext4_sectors}" ]; then
+    echo "ERROR: state partition (${state_sectors} sectors) smaller than 128 MiB" >&2
+    exit 1
+fi
+dd if="${OUT_DIR}/ibitus-disk.img" of="${STATE_DUMP}" bs=512 skip="${state_start}" count="${ext4_sectors}" status=none
+DEBUGFS_BIN="$(command -v debugfs || echo /usr/sbin/debugfs)"
+sealed_stat="$("${DEBUGFS_BIN}" -R "stat /aron/jwt-signer.sealed" "${STATE_DUMP}" 2>&1)"
+if ! grep -Eq 'Size:[[:space:]]+[1-9][0-9]*' <<< "${sealed_stat}"; then
+    echo "ERROR: /aron/jwt-signer.sealed missing or empty on state partition:" >&2
+    printf '%s\n' "${sealed_stat}" >&2
+    exit 1
+fi
+pkcs8_stat="$("${DEBUGFS_BIN}" -R "stat /aron/jwt-signer.pkcs8" "${STATE_DUMP}" 2>&1 || true)"
+if grep -q "Inode:" <<< "${pkcs8_stat}"; then
+    echo "ERROR: unencrypted /aron/jwt-signer.pkcs8 unexpectedly present on state partition!" >&2
+    exit 1
+fi
+server_key_stat="$("${DEBUGFS_BIN}" -R "stat /oquenad/server.key" "${STATE_DUMP}" 2>&1 || true)"
+if ! grep -q "Inode:" <<< "${server_key_stat}"; then
+    echo "ERROR: /oquenad/server.key missing from state partition!" >&2
+    exit 1
+fi
+rm -f "${STATE_DUMP}"
+echo "PASS [Dogfood TPM custody]: jwt-signer.sealed present, jwt-signer.pkcs8 absent, server.key stored only on ext4 state!"
 
 sleep 0.2
 for marker in \
