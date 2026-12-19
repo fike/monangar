@@ -14,18 +14,23 @@ SHA256SUMS_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/sha25
 
 CACHE_DIR="${REPO_ROOT}/cache"
 KSPP_CONFIG="${REPO_ROOT}/kernel/linux-6.12-kspp.config"
+KSPP_MOD_CONFIG="${REPO_ROOT}/kernel/linux-6.12-kspp-signed-modules.config"
 PINNED_SHA_FILE="${REPO_ROOT}/kernel/linux-6.12.sha256"
 KERNEL_KEYRING="${REPO_ROOT}/kernel/keys/kernel-org-autosigner.gpg"
 OUT_KERNEL="${CACHE_DIR}/vmlinuz-${KERNEL_VERSION}-ibitus"
+PROFILE="${IBITUS_KERNEL_PROFILE:-monolithic}"
 DRY_RUN=0
 FORCE=0
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--force] [--out PATH]
+Usage: $(basename "$0") [--dry-run] [--force] [--profile monolithic|signed-modules] [--out PATH]
 
 Verifies kernel.org PGP signature and repo-pinned SHA-256 checksum, configures,
 and deterministically compiles Linux ${KERNEL_VERSION} LTS with the IbitusOS KSPP fragment.
+  --profile monolithic      Default Horizon 1 profile (CONFIG_MODULES disabled).
+  --profile signed-modules  Opt-in overlay for signed .ko sysext modules (fike/monangar#7);
+                            requires IBITUS_MODULE_SIGNING_KEY pointing to a PEM signing key.
 EOF
 }
 
@@ -38,6 +43,15 @@ while [ "$#" -gt 0 ]; do
         --force)
             FORCE=1
             shift
+            ;;
+        --profile)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                echo "ERROR: --profile requires monolithic or signed-modules" >&2
+                usage >&2
+                exit 2
+            fi
+            PROFILE="$2"
+            shift 2
             ;;
         --out)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
@@ -77,9 +91,17 @@ SRC_DIR="${CACHE_DIR}/linux-${KERNEL_VERSION}"
 BUILD_DIR="${CACHE_DIR}/build-linux-${KERNEL_VERSION}"
 INPUTS_HASH_FILE="${OUT_KERNEL}.inputs.sha256"
 
+case "${PROFILE}" in
+    monolithic|signed-modules) ;;
+    *)
+        echo "ERROR: unsupported --profile '${PROFILE}' (expected monolithic or signed-modules)" >&2
+        exit 2
+        ;;
+esac
+
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would verify ${TARBALL_NAME} PGP (${KERNEL_KEYRING}) + pinned SHA-256 (${PINNED_SHA_FILE}) in ${CACHE_DIR}"
-    echo "[dry-run] Would configure x86_64_defconfig + ${KSPP_CONFIG} and verify all post-olddefconfig Kconfig directives"
+    echo "[dry-run] Would configure x86_64_defconfig + ${KSPP_CONFIG} (profile=${PROFILE}) and verify all post-olddefconfig Kconfig directives"
     echo "[dry-run] Would build reproducible bzImage -> ${OUT_KERNEL}"
     exit 0
 fi
@@ -98,6 +120,19 @@ for req_file in "${KSPP_CONFIG}" "${PINNED_SHA_FILE}" "${KERNEL_KEYRING}"; do
     fi
 done
 
+MODULE_KEY_PATH=""
+if [ "${PROFILE}" = "signed-modules" ]; then
+    if [ ! -s "${KSPP_MOD_CONFIG}" ]; then
+        echo "ERROR: missing signed-modules overlay fragment at ${KSPP_MOD_CONFIG}" >&2
+        exit 1
+    fi
+    if [ -z "${IBITUS_MODULE_SIGNING_KEY:-}" ] || [ ! -s "${IBITUS_MODULE_SIGNING_KEY}" ]; then
+        echo "ERROR: --profile signed-modules requires IBITUS_MODULE_SIGNING_KEY pointing to an existing PEM key" >&2
+        exit 1
+    fi
+    MODULE_KEY_PATH="$(readlink -f "${IBITUS_MODULE_SIGNING_KEY}")"
+fi
+
 pinned_hash="$(awk -v file="${TARBALL_NAME}" '!/^[[:space:]]*(#|$)/ && $2 == file { print $1; exit }' "${PINNED_SHA_FILE}")"
 if [ -z "${pinned_hash}" ] || ! [[ "${pinned_hash}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERROR: missing or invalid pinned SHA-256 digest for ${TARBALL_NAME} in ${PINNED_SHA_FILE}" >&2
@@ -114,10 +149,14 @@ export KBUILD_BUILD_HOST="monangar"
 export KBUILD_BUILD_VERSION="1"
 
 kspp_sha="$(sha256sum "${KSPP_CONFIG}" | awk '{print $1}')"
+kspp_mod_sha="none"
+if [ "${PROFILE}" = "signed-modules" ]; then
+    kspp_mod_sha="$(sha256sum "${KSPP_MOD_CONFIG}" | awk '{print $1}')"
+fi
 gcc_ver="$(gcc --version | head -n 1)"
 inputs_digest="$(
-    printf 'version=%s\nepoch=%s\ntarball=%s\nkspp=%s\ngcc=%s\n' \
-        "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${kspp_sha}" "${gcc_ver}" \
+    printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\n' \
+        "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" \
         | sha256sum | awk '{print $1}'
 )"
 
@@ -180,16 +219,21 @@ esac
 rm -rf "${BUILD_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-echo "==> Configuring Linux ${KERNEL_VERSION} with x86_64_defconfig + ${KSPP_CONFIG}"
+echo "==> Configuring Linux ${KERNEL_VERSION} with x86_64_defconfig + ${KSPP_CONFIG} (profile=${PROFILE})"
 make -C "${SRC_DIR}" O="${BUILD_DIR}" x86_64_defconfig
-"${SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" "${BUILD_DIR}/.config" "${KSPP_CONFIG}"
+if [ "${PROFILE}" = "signed-modules" ]; then
+    "${SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" "${BUILD_DIR}/.config" "${KSPP_CONFIG}" "${KSPP_MOD_CONFIG}"
+    "${SRC_DIR}/scripts/config" --file "${BUILD_DIR}/.config" --set-str MODULE_SIG_KEY "${MODULE_KEY_PATH}"
+else
+    "${SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" "${BUILD_DIR}/.config" "${KSPP_CONFIG}"
+fi
 make -C "${SRC_DIR}" O="${BUILD_DIR}" olddefconfig
 
-python3 - "${KSPP_CONFIG}" "${BUILD_DIR}/.config" <<'PY'
+python3 - "${KSPP_CONFIG}" "${KSPP_MOD_CONFIG}" "${PROFILE}" "${BUILD_DIR}/.config" <<'PY'
 import re
 import sys
 
-frag_path, cfg_path = sys.argv[1:3]
+frag_path, mod_frag_path, profile, cfg_path = sys.argv[1:5]
 with open(cfg_path, "r", encoding="utf-8") as fh:
     resolved_lines = set(fh.read().splitlines())
 
@@ -202,34 +246,48 @@ for line in resolved_lines:
         sym, val = line.split("=", 1)
         resolved_map[sym] = val
 
-errors = []
 set_re = re.compile(r"^(CONFIG_[A-Z0-9_]+)=(.+)$")
 unset_re = re.compile(r"^# (CONFIG_[A-Z0-9_]+) is not set$")
 
-with open(frag_path, "r", encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.strip()
-        if not line:
-            continue
-        m_unset = unset_re.match(line)
-        if m_unset:
-            sym = m_unset.group(1)
-            cur = resolved_map.get(sym)
-            if cur in ("y", "m"):
-                errors.append(f"{sym}: expected disabled, got '{sym}={cur}'")
-            elif line not in resolved_lines:
-                errors.append(f"{sym}: '# {sym} is not set' was dropped or hidden by Kconfig dependencies")
-            continue
-        if line.startswith("#"):
-            continue
-        m_set = set_re.match(line)
-        if not m_set:
-            errors.append(f"unrecognized Kconfig directive in fragment: {line!r}")
-            continue
-        sym, expected = m_set.group(1), m_set.group(2)
-        if line not in resolved_lines:
-            cur = resolved_map.get(sym, "<absent>")
-            errors.append(f"{sym}: expected '{line}', resolved '{cur}'")
+
+def parse_fragment(path: str, target: dict[str, tuple[str, str]], errors: list[str]) -> None:
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            m_unset = unset_re.match(line)
+            if m_unset:
+                target[m_unset.group(1)] = ("unset", line)
+                continue
+            if line.startswith("#"):
+                continue
+            m_set = set_re.match(line)
+            if not m_set:
+                errors.append(f"unrecognized Kconfig directive in {path}: {line!r}")
+                continue
+            target[m_set.group(1)] = ("set", line)
+
+
+errors: list[str] = []
+expected: dict[str, tuple[str, str]] = {}
+parse_fragment(frag_path, expected, errors)
+if profile == "signed-modules":
+    parse_fragment(mod_frag_path, expected, errors)
+
+for sym, (kind, line) in expected.items():
+    if kind == "unset":
+        cur = resolved_map.get(sym)
+        if cur in ("y", "m"):
+            errors.append(f"{sym}: expected disabled, got '{sym}={cur}'")
+        elif line not in resolved_lines:
+            # CONFIG_9P_FS depends on CONFIG_NET_9P and disappears from .config when NET_9P=n.
+            if sym == "CONFIG_9P_FS" and resolved_map.get("CONFIG_NET_9P") in (None, "n") and cur is None:
+                continue
+            errors.append(f"{sym}: '{line}' was dropped or hidden by Kconfig dependencies")
+    elif line not in resolved_lines:
+        cur = resolved_map.get(sym, "<absent>")
+        errors.append(f"{sym}: expected '{line}', resolved '{cur}'")
 
 if errors:
     print("ERROR: post-olddefconfig Kconfig verification failed:", file=sys.stderr)
@@ -237,15 +295,43 @@ if errors:
         print(f"  - {err}", file=sys.stderr)
     raise SystemExit(1)
 
-for implied_off in ("CONFIG_SND", "CONFIG_SUNRPC", "CONFIG_SUNRPC_DEBUG"):
+forbidden_post = [
+    "CONFIG_SND",
+    "CONFIG_SUNRPC",
+    "CONFIG_SUNRPC_DEBUG",
+    "CONFIG_IA32_EMULATION",
+    "CONFIG_SLAB_MERGE_DEFAULT",
+    "CONFIG_9P_FS",
+    "CONFIG_NET_9P",
+    "CONFIG_SECURITY_SELINUX",
+    "CONFIG_NF_CONNTRACK_FTP",
+    "CONFIG_NF_CONNTRACK_IRC",
+    "CONFIG_NF_CONNTRACK_SIP",
+    "CONFIG_X86_MSR",
+    "CONFIG_X86_CPUID",
+    "CONFIG_X86_IOPL_IOPERM",
+    "CONFIG_MODIFY_LDT_SYSCALL",
+    "CONFIG_BINFMT_MISC",
+    "CONFIG_DEVPORT",
+    "CONFIG_MEMCG_V1",
+    "CONFIG_CPUSETS_V1",
+    "CONFIG_CGROUP_DEBUG",
+    "CONFIG_CGROUP_DEVICE",
+    "CONFIG_CGROUP_NET_CLASSID",
+    "CONFIG_NET_CLS_CGROUP",
+    "CONFIG_CGROUP_NET_PRIO",
+]
+if profile != "signed-modules":
+    forbidden_post.append("CONFIG_MODULES")
+for implied_off in forbidden_post:
     if resolved_map.get(implied_off) in ("y", "m"):
         print(f"ERROR: forbidden legacy option '{implied_off}={resolved_map[implied_off]}' enabled", file=sys.stderr)
         raise SystemExit(1)
 
-print("PASS: all KSPP kernel config directives survived olddefconfig verbatim.")
+print(f"PASS: all KSPP kernel config directives survived olddefconfig verbatim (profile={profile}).")
 PY
 
-if [ -e "${BUILD_DIR}/certs/signing_key.pem" ]; then
+if [ "${PROFILE}" = "monolithic" ] && [ -e "${BUILD_DIR}/certs/signing_key.pem" ]; then
     echo "ERROR: unexpected ephemeral module signing key found in ${BUILD_DIR}/certs/signing_key.pem" >&2
     exit 1
 fi
