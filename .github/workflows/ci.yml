@@ -25,26 +25,30 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Uirapia v0.3.0 (SHA-256 verified)
-        env:
-          UIRAPIA_VERSION: v0.3.0
-          UIRAPIA_TARGET: x86_64-unknown-linux-gnu
-          UIRAPIA_SHA256: e60a0bbd7da4a48c29eedc23ff01322ca7c924ca0690ff7ef6714e5f2f7a2c86
-        run: |
-          archive="uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}.tar.gz"
-          curl -fsSL "https://github.com/fike/uirapia/releases/download/${UIRAPIA_VERSION}/${archive}" \
-            -o "${RUNNER_TEMP}/${archive}"
-          echo "${UIRAPIA_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
-          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
-          install -d "${RUNNER_TEMP}/bin"
-          install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
-          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Lint toolchain/Dockerfile
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: toolchain/Dockerfile
 
       - name: Run strict unified verification gates
-        run: ./scripts/verify.sh --strict
+        run: ./scripts/verify.sh --strict --skip-uirapia
 
       - name: Inspect toolchain dependency status
         run: ./toolchain/check-host-deps.sh
+
+  dockerfile:
+    name: Build Toolchain Container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build toolchain/Dockerfile
+        run: docker build -f toolchain/Dockerfile -t monangar-toolchain:ci toolchain
 
   uirapia:
     name: Uirapia AppSec (SAST, Secrets, SCA, IaC)
@@ -73,6 +77,9 @@ jobs:
           install -d "${RUNNER_TEMP}/bin"
           install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Sync live OSV.dev, EPSS & CISA KEV advisories
+        run: uirapia advisories sync .
 
       - name: Run Uirapia v0.3.0 multi-engine scan (SAST, Secrets, IaC/MCP/Sumex)
         id: scan

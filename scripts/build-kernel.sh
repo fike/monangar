@@ -74,12 +74,25 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case "${OUT_KERNEL}" in
-    ""|"/"|"/bin"|"/bin/"*|"/boot"|"/boot/"*|"/dev"|"/dev/"*|"/etc"|"/etc/"*|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/proc"|"/proc/"*|"/root"|"/root/"*|"/sbin"|"/sbin/"*|"/sys"|"/sys/"*|"/usr"|"/usr/"*)
-        echo "ERROR: refusing unsafe --out path '${OUT_KERNEL}'" >&2
-        exit 2
-        ;;
-esac
+if ! python3 - "${OUT_KERNEL}" <<'PY'
+import os, sys
+
+raw = sys.argv[1]
+if not raw or not raw.strip():
+    raise SystemExit("ERROR: --out must not be empty")
+if ".." in raw.replace("\\", "/").split("/"):
+    raise SystemExit(f"ERROR: refusing --out containing '..': {raw}")
+if os.path.islink(raw):
+    raise SystemExit(f"ERROR: refusing symlink --out: {raw}")
+real = os.path.realpath(os.path.abspath(raw))
+home = os.path.realpath(os.path.expanduser("~"))
+blocked = {"/", home, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
+if real in blocked or any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home)):
+    raise SystemExit(f"ERROR: refusing unsafe canonical --out '{raw}' (resolved: '{real}')")
+PY
+then
+    exit 2
+fi
 if [ -d "${OUT_KERNEL}" ]; then
     echo "ERROR: --out path '${OUT_KERNEL}' is a directory" >&2
     exit 2
@@ -155,8 +168,9 @@ if [ "${PROFILE}" = "signed-modules" ]; then
 fi
 gcc_ver="$(gcc --version | head -n 1)"
 inputs_digest="$(
-    printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\n' \
+    printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\nkcflags=%s\nkcppflags=%s\nllvm=%s\nllvm_ias=%s\ncc=%s\nld=%s\n' \
         "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" \
+        "${KCFLAGS:-}" "${KCPPFLAGS:-}" "${LLVM:-}" "${LLVM_IAS:-}" "${CC:-}" "${LD:-}" \
         | sha256sum | awk '{print $1}'
 )"
 
@@ -165,12 +179,19 @@ if [ "${FORCE}" -eq 0 ] && [ -s "${OUT_KERNEL}" ] && [ -s "${INPUTS_HASH_FILE}" 
     exit 0
 fi
 
+WORK_DIR="$(mktemp -d)"
+cleanup_work() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup_work EXIT
+
 mkdir -p "${CACHE_DIR}" "$(dirname "${OUT_KERNEL}")"
 
+VERIFIED_SUMS="${WORK_DIR}/sha256sums.verified"
 use_cached_sums=0
 if [ "${FORCE}" -eq 0 ] && [ -s "${SUMS_PATH}" ]; then
-    if gpgv --keyring "${KERNEL_KEYRING}" "${SUMS_PATH}" >/dev/null 2>&1; then
-        cached_sums_hash="$(awk -v file="${TARBALL_NAME}" '$2 == file { print $1; exit }' "${SUMS_PATH}")"
+    if gpgv --keyring "${KERNEL_KEYRING}" --output "${VERIFIED_SUMS}" "${SUMS_PATH}" >/dev/null 2>&1; then
+        cached_sums_hash="$(awk -v file="${TARBALL_NAME}" '$2 == file { print $1; exit }' "${VERIFIED_SUMS}")"
         if [ "${cached_sums_hash}" = "${pinned_hash}" ]; then
             use_cached_sums=1
         fi
@@ -179,34 +200,45 @@ fi
 
 if [ "${use_cached_sums}" -eq 0 ]; then
     echo "==> Fetching kernel.org sha256sums.asc"
-    curl -fsSL "${SHA256SUMS_URL}" -o "${SUMS_PATH}.tmp"
-    if ! gpgv --keyring "${KERNEL_KEYRING}" "${SUMS_PATH}.tmp"; then
-        rm -f "${SUMS_PATH}.tmp"
+    sums_dl="${WORK_DIR}/sha256sums.asc"
+    curl -fsSL "${SHA256SUMS_URL}" -o "${sums_dl}"
+    if ! gpgv --keyring "${KERNEL_KEYRING}" --output "${VERIFIED_SUMS}" "${sums_dl}"; then
         echo "ERROR: PGP signature verification failed for ${SHA256SUMS_URL}" >&2
         exit 1
     fi
-    mv "${SUMS_PATH}.tmp" "${SUMS_PATH}"
+    mv -f "${sums_dl}" "${SUMS_PATH}"
 fi
 
-sums_hash="$(awk -v file="${TARBALL_NAME}" '$2 == file { print $1; exit }' "${SUMS_PATH}")"
+sums_hash="$(awk -v file="${TARBALL_NAME}" '$2 == file { print $1; exit }' "${VERIFIED_SUMS}")"
 if [ -z "${sums_hash}" ] || [ "${sums_hash}" != "${pinned_hash}" ]; then
-    echo "ERROR: sha256sums.asc digest '${sums_hash:-none}' != pinned SHA-256 '${pinned_hash}' for ${TARBALL_NAME}" >&2
+    echo "ERROR: verified sha256sums digest '${sums_hash:-none}' != pinned SHA-256 '${pinned_hash}' for ${TARBALL_NAME}" >&2
     exit 1
 fi
 echo "==> Verified kernel.org PGP signature and pinned SHA-256 (${pinned_hash})"
 
 if [ ! -f "${TARBALL_PATH}" ] || ! printf '%s  %s\n' "${pinned_hash}" "${TARBALL_PATH}" | sha256sum -c - --status; then
     echo "==> Downloading ${KERNEL_URL}"
-    curl -fsSL "${KERNEL_URL}" -o "${TARBALL_PATH}.tmp"
-    mv "${TARBALL_PATH}.tmp" "${TARBALL_PATH}"
+    tar_dl="${WORK_DIR}/${TARBALL_NAME}"
+    curl -fsSL "${KERNEL_URL}" -o "${tar_dl}"
+    mv -f "${tar_dl}" "${TARBALL_PATH}"
 fi
 
 echo "==> Verifying SHA-256 of ${TARBALL_NAME}"
 printf '%s  %s\n' "${pinned_hash}" "${TARBALL_PATH}" | sha256sum -c -
 
-if [ ! -d "${SRC_DIR}" ]; then
-    echo "==> Extracting ${TARBALL_NAME} to ${SRC_DIR}"
+SRC_STAMP="${SRC_DIR}/.verified-sha256"
+if [ "${FORCE}" -eq 1 ] || [ ! -d "${SRC_DIR}" ] || [ "$(cat "${SRC_STAMP}" 2>/dev/null || true)" != "${pinned_hash}" ]; then
+    case "${SRC_DIR}" in
+        "${CACHE_DIR}/linux-"*) ;;
+        *)
+            echo "ERROR: refusing unexpected SRC_DIR '${SRC_DIR}'" >&2
+            exit 1
+            ;;
+    esac
+    echo "==> Extracting verified ${TARBALL_NAME} to ${SRC_DIR}"
+    rm -rf "${SRC_DIR}"
     tar -xJf "${TARBALL_PATH}" -C "${CACHE_DIR}"
+    printf '%s\n' "${pinned_hash}" > "${SRC_STAMP}"
 fi
 
 case "${BUILD_DIR}" in

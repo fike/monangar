@@ -115,12 +115,25 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case "${OUT_DIR}" in
-    ""|"/"|"/bin"|"/bin/"*|"/boot"|"/boot/"*|"/dev"|"/dev/"*|"/etc"|"/etc/"*|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/proc"|"/proc/"*|"/root"|"/root/"*|"/sbin"|"/sbin/"*|"/sys"|"/sys/"*|"/usr"|"/usr/"*)
-        echo "ERROR: refusing unsafe --out-dir path '${OUT_DIR}'" >&2
-        exit 2
-        ;;
-esac
+if ! python3 - "${OUT_DIR}" <<'PY'
+import os, sys
+
+raw = sys.argv[1]
+if not raw or not raw.strip():
+    raise SystemExit("ERROR: --out-dir must not be empty")
+if ".." in raw.replace("\\", "/").split("/"):
+    raise SystemExit(f"ERROR: refusing --out-dir containing '..': {raw}")
+if os.path.islink(raw):
+    raise SystemExit(f"ERROR: refusing symlink --out-dir: {raw}")
+real = os.path.realpath(os.path.abspath(raw))
+home = os.path.realpath(os.path.expanduser("~"))
+blocked = {"/", home, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
+if real in blocked or any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home)):
+    raise SystemExit(f"ERROR: refusing unsafe canonical --out-dir '{raw}' (resolved: '{real}')")
+PY
+then
+    exit 2
+fi
 
 if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --source-date-epoch / SOURCE_DATE_EPOCH must be an integer, got '${SOURCE_DATE_EPOCH}'" >&2
@@ -271,13 +284,19 @@ PY
 
 BASE_CMDLINE="$(grep -vE '^[[:space:]]*(#|$)' "${CMDLINE_FILE}" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
 
+WORK_DIR="$(mktemp -d)"
+cleanup() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
 mkdir -p "${OUT_DIR}"
-OS_RELEASE_TMP="${OUT_DIR}/os-release"
+OS_RELEASE_TMP="${WORK_DIR}/os-release"
 UKI_OUT_A="${OUT_DIR}/ibitus-slot-a.efi"
 UKI_OUT_B="${OUT_DIR}/ibitus-slot-b.efi"
-BOOT_SIGNED="${OUT_DIR}/systemd-bootx64.signed.efi"
-ESP_IMG="${OUT_DIR}/esp.img"
-ESP_STAGE="${OUT_DIR}/esp-stage"
+BOOT_SIGNED="${WORK_DIR}/systemd-bootx64.signed.efi"
+ESP_IMG="${WORK_DIR}/esp.img"
+ESP_STAGE="${WORK_DIR}/esp-stage"
 DISK_IMG="${OUT_DIR}/ibitus-disk.img"
 
 cat > "${OS_RELEASE_TMP}" <<EOF
@@ -290,7 +309,9 @@ EOF
 sign_pe_deterministic() {
     local in_efi="$1"
     local out_efi="$2"
-    local p7_tmp="${out_efi}.p7"
+    local p7_name
+    p7_name="$(basename "${out_efi}")"
+    local p7_tmp="${WORK_DIR}/${p7_name}.p7"
 
     /usr/bin/python3 - "${in_efi}" "${SOURCE_DATE_EPOCH}" <<'PY'
 import sys
@@ -307,8 +328,10 @@ PY
     /usr/bin/python3 - "${in_efi}" "${UEFI_KEY}" "${UEFI_CERT}" "${p7_tmp}" "${SOURCE_DATE_EPOCH}" <<'PY'
 import datetime
 import hashlib
+import os
 import subprocess
 import sys
+import tempfile
 
 efi_path, key_path, cert_path, out_p7, epoch_s = sys.argv[1:6]
 epoch = int(epoch_s)
@@ -325,26 +348,52 @@ def der_tlv(tag: int, body: bytes) -> bytes:
     return bytes([tag]) + der_len(len(body)) + body
 
 
-def read_tlv(buf: bytes, off: int):
+def read_tlv(buf: bytes, off: int) -> tuple[int, int, int, int]:
+    if off < 0 or off + 2 > len(buf):
+        raise SystemExit(f"ERROR: truncated DER TLV header at offset {off} (len={len(buf)})")
     tag = buf[off]
     l0 = buf[off + 1]
     if l0 < 0x80:
         hlen, length = 2, l0
     else:
         nb = l0 & 0x7F
+        if nb == 0 or nb > 4 or off + 2 + nb > len(buf):
+            raise SystemExit(f"ERROR: invalid DER TLV length bytes ({nb}) at offset {off}")
         hlen = 2 + nb
         length = int.from_bytes(buf[off + 2 : off + hlen], "big")
-    return tag, off + hlen, length, off + hlen + length
+    val_off = off + hlen
+    end = val_off + length
+    if end > len(buf):
+        raise SystemExit(f"ERROR: truncated DER TLV body at offset {off} (end={end}, len={len(buf)})")
+    return tag, val_off, length, end
 
 
-raw_tmp = out_p7 + ".raw"
-subprocess.run(
-    ["sbsign", "--detached", "--key", key_path, "--cert", cert_path, "--output", raw_tmp, efi_path],
-    check=True,
-    stdout=subprocess.DEVNULL,
+key_info = subprocess.check_output(
+    ["openssl", "pkey", "-in", key_path, "-text", "-noout"],
     stderr=subprocess.DEVNULL,
+    text=True,
 )
-raw_p7 = open(raw_tmp, "rb").read()
+if "modulus:" in key_info or "RSA Private-Key" in key_info:
+    sig_alg_der = der_tlv(0x30, bytes.fromhex("06092a864886f70d010101") + b"\x05\x00")
+elif "ASN1 OID:" in key_info or "NIST CURVE:" in key_info or "EC Private-Key" in key_info:
+    sig_alg_der = der_tlv(0x30, bytes.fromhex("06082a8648ce3d040302"))
+else:
+    raise SystemExit("ERROR: unsupported UEFI signing key algorithm (only RSA and ECDSA are supported)")
+
+raw_fd, raw_tmp = tempfile.mkstemp(prefix="ibitus-sbsign-", suffix=".p7")
+os.close(raw_fd)
+try:
+    subprocess.run(
+        ["sbsign", "--detached", "--key", key_path, "--cert", cert_path, "--output", raw_tmp, efi_path],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    with open(raw_tmp, "rb") as fh:
+        raw_p7 = fh.read()
+finally:
+    if os.path.exists(raw_tmp):
+        os.unlink(raw_tmp)
 
 _, p, _, _ = read_tlv(raw_p7, 0)
 _, _, _, p = read_tlv(raw_p7, p)
@@ -377,20 +426,21 @@ issuer_der = cert_der[iss_start:p]
 
 oid_signed_data = bytes.fromhex("06092a864886f70d010702")
 oid_sha256 = bytes.fromhex("0609608648016503040201")
-oid_rsa_enc = bytes.fromhex("06092a864886f70d010101")
 oid_content_type = bytes.fromhex("06092a864886f70d010903")
 oid_signing_time = bytes.fromhex("06092a864886f70d010905")
 oid_msg_digest = bytes.fromhex("06092a864886f70d010904")
 oid_spc_indirect = bytes.fromhex("060a2b060104018237020104")
 
 alg_sha256 = der_tlv(0x30, oid_sha256 + b"\x05\x00")
-alg_rsa = der_tlv(0x30, oid_rsa_enc + b"\x05\x00")
 
 dt = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
-utctime = dt.strftime("%y%m%d%H%M%SZ").encode("ascii")
+if 1950 <= dt.year <= 2049:
+    time_der = der_tlv(0x17, dt.strftime("%y%m%d%H%M%SZ").encode("ascii"))
+else:
+    time_der = der_tlv(0x18, dt.strftime("%Y%m%d%H%M%SZ").encode("ascii"))
 
 attr_ct = der_tlv(0x30, oid_content_type + der_tlv(0x31, oid_spc_indirect))
-attr_st = der_tlv(0x30, oid_signing_time + der_tlv(0x31, der_tlv(0x17, utctime)))
+attr_st = der_tlv(0x30, oid_signing_time + der_tlv(0x31, time_der))
 attr_md = der_tlv(0x30, oid_msg_digest + der_tlv(0x31, der_tlv(0x04, spc_digest)))
 attrs_sorted = b"".join(sorted([attr_ct, attr_st, attr_md]))
 
@@ -407,7 +457,7 @@ signer_info = der_tlv(
     + der_tlv(0x30, issuer_der + serial_der)
     + alg_sha256
     + der_tlv(0xA0, attrs_sorted)
-    + alg_rsa
+    + sig_alg_der
     + der_tlv(0x04, sig_bytes),
 )
 signed_data = der_tlv(
@@ -424,7 +474,7 @@ PY
 
     cp -f "${in_efi}" "${out_efi}"
     sbattach --attach "${p7_tmp}" "${out_efi}"
-    rm -f "${p7_tmp}" "${p7_tmp}.raw"
+    rm -f "${p7_tmp}"
     sbverify --cert "${UEFI_CERT}" "${out_efi}"
 }
 
@@ -433,8 +483,8 @@ build_and_verify_slot_uki() {
     local root_uuid="$2"
     local verity_uuid="$3"
     local uki_out="$4"
-    local cmdline_tmp="${OUT_DIR}/uki-cmdline-${slot}.txt"
-    local uki_raw="${OUT_DIR}/ibitus-slot-${slot}.unsigned.efi"
+    local cmdline_tmp="${WORK_DIR}/uki-cmdline-${slot}.txt"
+    local uki_raw="${WORK_DIR}/ibitus-slot-${slot}.unsigned.efi"
 
     local dm_waitfor="PARTUUID=${root_uuid},PARTUUID=${verity_uuid}"
     local dm_table="verity-root,,,ro, 0 ${NUM_SECTORS} verity 1 PARTUUID=${root_uuid} PARTUUID=${verity_uuid} 4096 4096 ${DATA_BLOCKS} ${HASH_START_BLOCK} sha256 ${ROOT_HASH} ${SALT} 1 restart_on_corruption"
@@ -639,8 +689,8 @@ if [ "${FORMAT_STATE}" -eq 1 ]; then
         echo "ERROR: mkfs.ext4 not found (${MKFS_EXT4})" >&2
         exit 1
     fi
-    STATE_SEED="${OUT_DIR}/state-seed"
-    STATE_IMG="${OUT_DIR}/state.ext4"
+    STATE_SEED="${WORK_DIR}/state-seed"
+    STATE_IMG="${WORK_DIR}/state.ext4"
     rm -rf "${STATE_SEED}" "${STATE_IMG}"
     mkdir -p "${STATE_SEED}"
     if [ -n "${STATE_SEED_DIR}" ]; then
