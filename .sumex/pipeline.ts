@@ -243,7 +243,7 @@ export default definePipeline({
         "COSIGN_KEY",
         "COSIGN_PASSWORD",
       ],
-      command: ["./scripts/package-release.sh"],
+      command: ["./scripts/package-release.sh", "--offline"],
       inputs: [
         "CHANGELOG.md",
         "kernel/**/*",

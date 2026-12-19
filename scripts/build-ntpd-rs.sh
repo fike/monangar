@@ -69,10 +69,10 @@ done
 guard_safe_dir() {
     local label="$1"
     local dir_path="$2"
-    if ! python3 - "${label}" "${dir_path}" <<'PY'
+    if ! python3 - "${label}" "${dir_path}" "${REPO_ROOT}" <<'PY'
 import os, sys
 
-label, raw = sys.argv[1], sys.argv[2]
+label, raw, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
 if not raw or not raw.strip():
     raise SystemExit(f"ERROR: {label} must not be empty")
 if ".." in raw.replace("\\", "/").split("/"):
@@ -80,9 +80,11 @@ if ".." in raw.replace("\\", "/").split("/"):
 if os.path.islink(raw):
     raise SystemExit(f"ERROR: refusing symlink {label}: {raw}")
 real = os.path.realpath(os.path.abspath(raw))
+real_repo = os.path.realpath(repo_root)
 home = os.path.realpath(os.path.expanduser("~"))
-blocked = {"/", home, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-if real in blocked or any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home)):
+in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
+blocked = {"/", home, real_repo, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
+if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home, real_repo))):
     raise SystemExit(f"ERROR: refusing unsafe canonical {label} '{raw}' (resolved: '{real}')")
 PY
     then
