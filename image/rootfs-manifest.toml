@@ -15,8 +15,8 @@ default_source_date_epoch = 1765641600
 [trust]
 # Public keys verifying Bottom Turtle dual-SPIRE trust bundles (ADR-0002 / PoC-2).
 bottom_turtle_keys = [
-  "/etc/ibitus/trust/a.pem",
-  "/etc/ibitus/trust/b.pem",
+  "/usr/lib/ibitus/trust/a.pem",
+  "/usr/lib/ibitus/trust/b.pem",
 ]
 
 [system_cotes]
@@ -40,6 +40,11 @@ forbidden_paths = [
   "/bin/dash",
   "/usr/bin/sh",
   "/usr/bin/bash",
+  "/usr/bin/ash",
+  "/usr/bin/dash",
+  "/usr/bin/env",
+  "/bin/busybox",
+  "/usr/bin/busybox",
   "/usr/sbin/sshd",
   "/usr/bin/ssh",
   "/usr/bin/sudo",

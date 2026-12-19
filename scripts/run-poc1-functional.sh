@@ -4,6 +4,7 @@
 # EROFS + dm-verity + signed UKI + GPT A/B disk, boots in QEMU/KVM + OVMF Secure Boot + swtpm,
 # and verifies ibctl <-> oquenad PQ-mTLS + Cedar authorization + Secure Boot + negative verity fail-closed.
 set -euo pipefail
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -222,26 +223,27 @@ fi
 chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/6: Staging zero-shell rootfs and building EROFS + dm-verity + signed UKI disk"
-rm -rf "${ROOTFS_DIR}"
+rm -rf "${ROOTFS_DIR}" "${OUT_DIR}/poc1-state-seed"
 mkdir -p \
     "${ROOTFS_DIR}/usr/libexec/ibitus" \
     "${ROOTFS_DIR}/usr/lib/ibitus/certs" \
-    "${ROOTFS_DIR}/etc/ibitus" \
+    "${ROOTFS_DIR}/var/lib/ibitus" \
     "${ROOTFS_DIR}/proc" \
     "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" \
     "${ROOTFS_DIR}/run" \
-    "${ROOTFS_DIR}/etc" \
     "${ROOTFS_DIR}/tmp" \
-    "${ROOTFS_DIR}/var"
+    "${OUT_DIR}/poc1-state-seed/oquenad"
 
 install -m 0755 "${IPISD_BIN}" "${ROOTFS_DIR}/usr/libexec/ibitus/ipisd"
 install -m 0755 "${OQUENAD_BIN}" "${ROOTFS_DIR}/usr/libexec/ibitus/oquenad"
 install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
 install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
-install -m 0600 "${PKI_DIR}/server.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.key"
+# Private keys never enter immutable EROFS; seed exclusively onto ext4 state partition.
+chmod 0700 "${OUT_DIR}/poc1-state-seed/oquenad"
+install -m 0600 "${PKI_DIR}/server.key" "${OUT_DIR}/poc1-state-seed/oquenad/server.key"
 
-cat > "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" <<'EOF'
+cat > "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" <<'EOF'
 # SPDX-License-Identifier: Apache-2.0
 schema_version = 1
 
@@ -250,23 +252,34 @@ name = "oquenad"
 exec_path = "/usr/libexec/ibitus/oquenad"
 args = [
     "--listen", "0.0.0.0:7443",
-    "--uds", "/run/ibitus/oquenad.sock",
+    "--uds", "/run/ibitus/oquenad/oquenad.sock",
+    "--socket-mode", "0660",
     "--ca-cert", "/usr/lib/ibitus/certs/ca.pem",
     "--server-cert", "/usr/lib/ibitus/certs/server.pem",
-    "--server-key", "/usr/lib/ibitus/certs/server.key",
-    "--wal-path", "/run/ibitus/tecus/oquenad.jsonl",
+    "--server-key", "/var/lib/ibitus/oquenad/server.key",
+    "--wal-path", "/var/lib/ibitus/tecus/oquenad.jsonl",
     "--node-id", "ibitus-poc1-vm",
     "--trust-domain", "ibitus.internal",
+    "--require-pq", "true",
 ]
 memory_max_bytes = 134217728
 pids_max = 128
 restart_on_failure = true
+uid = 1001
+gid = 1001
+supplementary_gids = [1000, 1010]
+capabilities = []
 EOF
 
-"${IPISD_BIN}" --manifest "${ROOTFS_DIR}/etc/ibitus/system-cotes.toml" --dry-run
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml"
+chmod -R go-w "${ROOTFS_DIR}"
+
+"${IPISD_BIN}" --manifest "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" --dry-run
 
 "${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
 "${SCRIPT_DIR}/build-uki-disk.sh" \
+    --format-state \
+    --state-seed-dir "${OUT_DIR}/poc1-state-seed" \
     --kernel "${KERNEL_IMG}" \
     --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
     --verity "${OUT_DIR}/ibitus-rootfs.verity" \

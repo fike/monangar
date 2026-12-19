@@ -8,6 +8,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 DRY_RUN=0
 FORMAT_STATE=0
+STATE_SEED_DIR=""
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 KERNEL=""
 EROFS=""
@@ -21,7 +22,7 @@ EFI_STUB="${IBITUS_EFI_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--format-state] --kernel PATH --erofs PATH --verity PATH \\
+Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] --kernel PATH --erofs PATH --verity PATH \\
            --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
@@ -48,6 +49,11 @@ while [ "$#" -gt 0 ]; do
         --format-state)
             FORMAT_STATE=1
             shift
+            ;;
+        --state-seed-dir)
+            require_arg "$@"
+            STATE_SEED_DIR="$2"
+            shift 2
             ;;
         --kernel)
             require_arg "$@"
@@ -476,7 +482,14 @@ if [ "${FORMAT_STATE}" -eq 1 ]; then
     STATE_IMG="${OUT_DIR}/state.ext4"
     rm -rf "${STATE_SEED}" "${STATE_IMG}"
     mkdir -p "${STATE_SEED}"
-    touch -d "@${SOURCE_DATE_EPOCH}" "${STATE_SEED}"
+    if [ -n "${STATE_SEED_DIR}" ]; then
+        if [ ! -d "${STATE_SEED_DIR}" ]; then
+            echo "ERROR: --state-seed-dir '${STATE_SEED_DIR}' does not exist or is not a directory" >&2
+            exit 1
+        fi
+        cp -a "${STATE_SEED_DIR}/." "${STATE_SEED}/"
+    fi
+    find "${STATE_SEED}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
     truncate -s "${STATE_EXT4_BYTES}" "${STATE_IMG}"
     E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH}" "${MKFS_EXT4}" -q -F \
         -U 66666666-7777-4888-8999-aaaaaaaaaaaa \

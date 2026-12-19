@@ -20,7 +20,10 @@ fi
 python3 - "${KCONFIG}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${KEYRING}" <<'PY'
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 
 kconfig_path, cmdline_path, sfdisk_path, manifest_path, sha_path, keyring_path = sys.argv[1:7]
@@ -43,8 +46,35 @@ else:
     if not sha_lines or not any(re.match(r"^[0-9a-f]{64}\s+linux-[0-9.]+\.tar\.xz$", ln) for ln in sha_lines):
         fail("kernel-supply-chain", f"no valid pinned SHA-256 entry in {sha_path}")
 
+EXPECTED_KERNEL_GPG_FPR = "B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
 if not os.path.isfile(keyring_path) or os.path.getsize(keyring_path) == 0:
     fail("kernel-supply-chain", f"missing or empty kernel.org keyring at {keyring_path}")
+elif shutil.which("gpg") is None:
+    fail("kernel-supply-chain", "gpg is required to verify kernel-org-autosigner.gpg fingerprint")
+else:
+    with tempfile.TemporaryDirectory(prefix="ibitus-gpg-") as gpghome:
+        os.chmod(gpghome, 0o700)
+        res = subprocess.run(
+            ["gpg", "--homedir", gpghome, "--batch", "--show-keys", "--with-colons", keyring_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            fail("kernel-supply-chain", f"gpg failed reading {keyring_path}: {res.stderr.strip()}")
+        else:
+            fprs = [
+                parts[9]
+                for ln in res.stdout.splitlines()
+                if ln.startswith("fpr:")
+                for parts in [ln.split(":")]
+                if len(parts) > 9
+            ]
+            if EXPECTED_KERNEL_GPG_FPR not in fprs:
+                fail(
+                    "kernel-supply-chain",
+                    f"expected kernel.org fingerprint {EXPECTED_KERNEL_GPG_FPR}, found {fprs}",
+                )
 
 # 2. Strict KSPP Kconfig parsing (no substring or comment spoofing)
 print(f"==> Verifying KSPP kernel fragment ({kconfig_path})")
@@ -212,6 +242,15 @@ for key, expected in (
         fail("manifest-required", f"image.{key} must be {expected!r}, got {img.get(key)!r}")
 if not isinstance(img.get("default_source_date_epoch"), int) or img["default_source_date_epoch"] <= 0:
     fail("manifest-required", "image.default_source_date_epoch must be a positive integer")
+
+trust = manifest.get("trust", {})
+trust_keys = trust.get("bottom_turtle_keys", [])
+if not isinstance(trust_keys, list) or not trust_keys:
+    fail("manifest-required", "trust.bottom_turtle_keys must be non-empty")
+else:
+    for tk in trust_keys:
+        if not isinstance(tk, str) or not tk.startswith("/usr/lib/ibitus/trust/"):
+            fail("manifest-required", f"trust key '{tk}' must reside under /usr/lib/ibitus/trust/")
 
 sys_cotes = manifest.get("system_cotes", {})
 if sys_cotes.get("pid1") != "/usr/libexec/ibitus/ipisd":
