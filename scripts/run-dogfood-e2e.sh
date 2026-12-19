@@ -100,6 +100,7 @@ for req in cargo musl-gcc openssl file python3 tar; do
 done
 
 QEMU_PID=""
+SNAKEOIL_TMP_KEY=""
 cleanup() {
     set +e
     if [ -n "${QEMU_PID}" ] && kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -111,6 +112,9 @@ cleanup() {
         if [ -n "${swtpm_pid}" ] && kill -0 "${swtpm_pid}" 2>/dev/null; then
             kill "${swtpm_pid}" 2>/dev/null || true
         fi
+    fi
+    if [ -n "${SNAKEOIL_TMP_KEY}" ]; then
+        rm -f "${SNAKEOIL_TMP_KEY}"
     fi
 }
 trap cleanup EXIT
@@ -200,11 +204,9 @@ sign_leaf "server" "/CN=oquenad.ibitus.internal"
 sign_leaf "operator" "/CN=operator-dogfood.ibitus.internal"
 sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
 
-UEFI_SB_KEY="${PKI_DIR}/uefi-sb.key"
-UEFI_SB_CERT="${PKI_DIR}/uefi-sb.crt"
 if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
-    cp -f "${IBITUS_UEFI_KEY}" "${UEFI_SB_KEY}"
-    cp -f "${IBITUS_UEFI_CERT}" "${UEFI_SB_CERT}"
+    UEFI_SB_KEY="${IBITUS_UEFI_KEY}"
+    UEFI_SB_CERT="${IBITUS_UEFI_CERT}"
 else
     SNAKEOIL_KEY="/usr/share/ovmf/PkKek-1-snakeoil.key"
     SNAKEOIL_CERT="/usr/share/ovmf/PkKek-1-snakeoil.pem"
@@ -212,10 +214,13 @@ else
         echo "ERROR: OVMF snakeoil Secure Boot keypair not found (${SNAKEOIL_KEY}, ${SNAKEOIL_CERT})" >&2
         exit 1
     fi
-    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${UEFI_SB_KEY}"
-    cp -f "${SNAKEOIL_CERT}" "${UEFI_SB_CERT}"
+    echo "[warn] Using OVMF test snakeoil Secure Boot keypair (non-production)" >&2
+    SNAKEOIL_TMP_KEY="$(mktemp)"
+    chmod 600 "${SNAKEOIL_TMP_KEY}"
+    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${SNAKEOIL_TMP_KEY}"
+    UEFI_SB_KEY="${SNAKEOIL_TMP_KEY}"
+    UEFI_SB_CERT="${SNAKEOIL_CERT}"
 fi
-chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/7: Staging zero-shell 6-Cotis rootfs and formatting ext4 state disk"
 rm -rf "${ROOTFS_DIR}" "${OUT_DIR}/state-seed-input"

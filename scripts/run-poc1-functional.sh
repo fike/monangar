@@ -102,6 +102,7 @@ done
 
 QEMU_PID=""
 CORRUPT_QEMU_PID=""
+SNAKEOIL_TMP_KEY=""
 stop_pid_file() {
     local pid_file="$1"
     if [ -f "${pid_file}" ]; then
@@ -122,6 +123,9 @@ cleanup() {
     done
     stop_pid_file "${TPM_STATE}/swtpm.pid"
     stop_pid_file "${CORRUPT_TPM_STATE}/swtpm.pid"
+    if [ -n "${SNAKEOIL_TMP_KEY}" ]; then
+        rm -f "${SNAKEOIL_TMP_KEY}"
+    fi
     rm -rf "${CORRUPT_DISK}" "${CORRUPT_TPM_STATE}"
 }
 trap cleanup EXIT
@@ -205,11 +209,9 @@ sign_leaf "server" "/CN=oquenad.ibitus.internal"
 sign_leaf "operator" "/CN=operator-poc1.ibitus.internal"
 sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
 
-UEFI_SB_KEY="${PKI_DIR}/uefi-sb.key"
-UEFI_SB_CERT="${PKI_DIR}/uefi-sb.crt"
 if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
-    cp -f "${IBITUS_UEFI_KEY}" "${UEFI_SB_KEY}"
-    cp -f "${IBITUS_UEFI_CERT}" "${UEFI_SB_CERT}"
+    UEFI_SB_KEY="${IBITUS_UEFI_KEY}"
+    UEFI_SB_CERT="${IBITUS_UEFI_CERT}"
 else
     SNAKEOIL_KEY="/usr/share/ovmf/PkKek-1-snakeoil.key"
     SNAKEOIL_CERT="/usr/share/ovmf/PkKek-1-snakeoil.pem"
@@ -217,10 +219,13 @@ else
         echo "ERROR: OVMF snakeoil Secure Boot keypair not found (${SNAKEOIL_KEY}, ${SNAKEOIL_CERT})" >&2
         exit 1
     fi
-    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${UEFI_SB_KEY}"
-    cp -f "${SNAKEOIL_CERT}" "${UEFI_SB_CERT}"
+    echo "[warn] Using OVMF test snakeoil Secure Boot keypair (non-production)" >&2
+    SNAKEOIL_TMP_KEY="$(mktemp)"
+    chmod 600 "${SNAKEOIL_TMP_KEY}"
+    openssl pkey -in "${SNAKEOIL_KEY}" -passin pass:snakeoil -out "${SNAKEOIL_TMP_KEY}"
+    UEFI_SB_KEY="${SNAKEOIL_TMP_KEY}"
+    UEFI_SB_CERT="${SNAKEOIL_CERT}"
 fi
-chmod 600 "${UEFI_SB_KEY}"
 
 echo "==> Step 4/6: Staging zero-shell rootfs and building EROFS + dm-verity + signed UKI disk"
 rm -rf "${ROOTFS_DIR}" "${OUT_DIR}/poc1-state-seed"

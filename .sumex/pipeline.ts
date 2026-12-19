@@ -163,7 +163,10 @@ export default definePipeline({
     step("advisories-uirapia", {
       stage: "scheduled",
       cache_policy: "disabled",
-      command: ["uirapia", "scan", ".", "--git-history=auto", "--require-fresh-advisories"],
+      commands: [
+        ["uirapia", "advisories", "sync", "."],
+        ["uirapia", "scan", ".", "--git-history=auto", "--require-fresh-advisories"],
+      ],
       inputs: [
         "kernel/**/*",
         "image/**/*",

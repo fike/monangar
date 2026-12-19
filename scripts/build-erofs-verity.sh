@@ -59,12 +59,25 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case "${OUT_DIR}" in
-    ""|"/"|"/bin"|"/bin/"*|"/boot"|"/boot/"*|"/dev"|"/dev/"*|"/etc"|"/etc/"*|"/lib"|"/lib/"*|"/lib64"|"/lib64/"*|"/proc"|"/proc/"*|"/root"|"/root/"*|"/sbin"|"/sbin/"*|"/sys"|"/sys/"*|"/usr"|"/usr/"*)
-        echo "ERROR: refusing unsafe --out-dir path '${OUT_DIR}'" >&2
-        exit 2
-        ;;
-esac
+if ! python3 - "${OUT_DIR}" <<'PY'
+import os, sys
+
+raw = sys.argv[1]
+if not raw or not raw.strip():
+    raise SystemExit("ERROR: --out-dir must not be empty")
+if ".." in raw.replace("\\", "/").split("/"):
+    raise SystemExit(f"ERROR: refusing --out-dir containing '..': {raw}")
+if os.path.islink(raw):
+    raise SystemExit(f"ERROR: refusing symlink --out-dir: {raw}")
+real = os.path.realpath(os.path.abspath(raw))
+home = os.path.realpath(os.path.expanduser("~"))
+blocked = {"/", home, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
+if real in blocked or any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home)):
+    raise SystemExit(f"ERROR: refusing unsafe canonical --out-dir '{raw}' (resolved: '{real}')")
+PY
+then
+    exit 2
+fi
 
 if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
     echo "ERROR: SOURCE_DATE_EPOCH must be an integer, got '${SOURCE_DATE_EPOCH}'" >&2

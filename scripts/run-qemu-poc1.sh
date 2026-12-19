@@ -89,6 +89,13 @@ if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || [ "${HOST_PORT}" -lt 1 ] || [ "${HOST_P
     exit 2
 fi
 
+for opt_val in "${DISK_IMG}" "${OVMF_CODE}" "${OVMF_VARS_TEMPLATE}" "${TPM_STATE}"; do
+    if [[ "${opt_val}" == *","* || "${opt_val}" == *$'\n'* || "${opt_val}" == *$'\r'* ]]; then
+        echo "ERROR: refusing path containing comma or control newline for QEMU option safety: '${opt_val}'" >&2
+        exit 2
+    fi
+done
+
 TPM_SOCK="${TPM_STATE}/swtpm-sock"
 OVMF_VARS_RUN="${TPM_STATE}/OVMF_VARS.fd"
 qemu_cmd=(
@@ -158,7 +165,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+rm -f "${TPM_SOCK}"
 swtpm socket --tpm2 --tpmstate "dir=${TPM_STATE}" --ctrl "type=unixio,path=${TPM_SOCK},terminate" --pid "file=${TPM_STATE}/swtpm.pid" --daemon
+swtpm_ready=0
+for _ in $(seq 1 100); do
+    if [ -S "${TPM_SOCK}" ]; then
+        swtpm_ready=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "${swtpm_ready}" -ne 1 ]; then
+    echo "ERROR: swtpm failed to create control socket at '${TPM_SOCK}' within 5s" >&2
+    exit 1
+fi
 "${qemu_cmd[@]}" &
 QEMU_CHILD_PID=$!
 set +e
