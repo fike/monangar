@@ -20,6 +20,9 @@ See the unified guides and acceptance matrices on the [IbitusOS Documentation Po
 | [`../scripts/run-poc1-functional.sh`](../scripts/run-poc1-functional.sh) | `--dry-run` | End-to-end PoC-1 test: builds kernel + static-pie musl `ipisd`/`oquenad` + host `ibctl`, boots VM, asserts `boot < 10 s`, `ipisd_rss < 8 MiB`, `dm_verity_enforced`, `tpm_ready`, `tecus` saga commit, and Cedar default-deny |
 | [`../scripts/run-dogfood-e2e.sh`](../scripts/run-dogfood-e2e.sh) | `--dry-run` | Full 6-System-Cotis Dogfood E2E test with `--format-state` `ext4` on `/dev/vda6`, TPM/Factotum, Netlink, Tier 1 `ibitus-cotis-probe`, inspect bundle, and live `ibctl node reboot` cross-reboot state check |
 | [`../scripts/run-v020-substrate-e2e.sh`](../scripts/run-v020-substrate-e2e.sh) | `--dry-run` | End-to-end `v0.2.0` (`#6`) substrate test: static `musl` `ntpd-rs`, Day-0 seed, SMBIOS OEM, `i6300esb` watchdog, live `systemd-boot` 3-fail Slot B -> Slot A rollback, and rootless LUKS2 state header verification |
+| [`../scripts/package-release.sh`](../scripts/package-release.sh) | `--dry-run`, `--verify` | Packages deterministic `monangar-${TAG}-factory.tar.gz`, CycloneDX 1.6 SBOM, and `SHA256SUMS.txt` (with optional keyed Cosign signing and GitHub Release upload in Sumex `release` stage) |
+| [`../scripts/run-scorecard.sh`](../scripts/run-scorecard.sh) | `--dry-run`, `--offline` | Runs local OpenSSF Scorecard checks (native `scorecard` or pinned container digest) and compares against published API scores on `scheduled` runs |
+| [`../scripts/upload-sarif.sh`](../scripts/upload-sarif.sh) | `--dry-run`, `--optional` | Uploads gzip+base64 Uirapia SARIF 2.1.0 results directly to GitHub Code Scanning via REST API on Sumex `post_merge` runs |
 | [`../image/verify-manifest.sh`](../image/verify-manifest.sh) | *(always fast)* | Enforces kernel Kconfig, `.cmdline`, A/B partition labels, and forbidden binary invariants |
 
 ## Benchmark & Acceptance Criteria
