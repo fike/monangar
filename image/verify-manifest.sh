@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 KCONFIG="${REPO_ROOT}/kernel/linux-6.12-kspp.config"
+KCONFIG_MOD="${REPO_ROOT}/kernel/linux-6.12-kspp-signed-modules.config"
 CMDLINE="${REPO_ROOT}/kernel/cmdline.txt"
 SFDISK="${REPO_ROOT}/image/partitions-ab.sfdisk"
 MANIFEST="${REPO_ROOT}/image/rootfs-manifest.toml"
@@ -17,7 +18,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-python3 - "${KCONFIG}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${KEYRING}" <<'PY'
+python3 - "${KCONFIG}" "${KCONFIG_MOD}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${KEYRING}" <<'PY'
 import os
 import re
 import shutil
@@ -26,7 +27,7 @@ import sys
 import tempfile
 import tomllib
 
-kconfig_path, cmdline_path, sfdisk_path, manifest_path, sha_path, keyring_path = sys.argv[1:7]
+kconfig_path, kconfig_mod_path, cmdline_path, sfdisk_path, manifest_path, sha_path, keyring_path = sys.argv[1:8]
 failures = []
 
 
@@ -101,6 +102,9 @@ required_kconfig_lines = [
     "CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y",
     "CONFIG_SECURITY_LANDLOCK=y",
     "CONFIG_SECURITY_YAMA=y",
+    "CONFIG_SECURITY_DMESG_RESTRICT=y",
+    "CONFIG_STATIC_USERMODEHELPER=y",
+    'CONFIG_STATIC_USERMODEHELPER_PATH=""',
     "CONFIG_BPF_LSM=y",
     "CONFIG_BPF_SYSCALL=y",
     "CONFIG_CGROUP_BPF=y",
@@ -108,20 +112,30 @@ required_kconfig_lines = [
     "CONFIG_FUSE_FS=y",
     "CONFIG_VSOCKETS=y",
     "CONFIG_EFIVAR_FS=y",
+    "CONFIG_DMI_SYSFS=y",
     "CONFIG_SLAB_FREELIST_HARDENED=y",
     "CONFIG_SLAB_FREELIST_RANDOM=y",
+    "# CONFIG_SLAB_MERGE_DEFAULT is not set",
+    "CONFIG_BUG_ON_DATA_CORRUPTION=y",
+    "CONFIG_LIST_HARDENED=y",
+    "CONFIG_SCHED_STACK_END_CHECK=y",
     "CONFIG_RANDOM_KMALLOC_CACHES=y",
     "CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y",
     "CONFIG_ZERO_CALL_USED_REGS=y",
     "CONFIG_DEFAULT_MMAP_MIN_ADDR=65536",
     "CONFIG_LEGACY_VSYSCALL_NONE=y",
     "CONFIG_MITIGATION_PAGE_TABLE_ISOLATION=y",
+    "CONFIG_MITIGATION_SLS=y",
+    "CONFIG_PANIC_ON_OOPS=y",
+    "CONFIG_PANIC_TIMEOUT=10",
+    "CONFIG_IOMMU_DEFAULT_DMA_STRICT=y",
     "CONFIG_EROFS_FS=y",
     "CONFIG_EROFS_FS_ZIP=y",
     "CONFIG_EROFS_FS_ZIP_ZSTD=y",
     "CONFIG_DM_VERITY=y",
     "CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG=y",
     "CONFIG_DM_CRYPT=y",
+    "CONFIG_BLK_DEV_NVME=y",
     "CONFIG_EXT4_FS=y",
     "CONFIG_TCG_TPM=y",
     "CONFIG_KVM=y",
@@ -142,6 +156,26 @@ required_kconfig_lines = [
     "# CONFIG_NFS_FS is not set",
     "# CONFIG_USB_SUPPORT is not set",
     "# CONFIG_CGROUP_CPUACCT is not set",
+    "# CONFIG_MEMCG_V1 is not set",
+    "# CONFIG_CPUSETS_V1 is not set",
+    "# CONFIG_CGROUP_DEBUG is not set",
+    "# CONFIG_CGROUP_DEVICE is not set",
+    "# CONFIG_CGROUP_NET_CLASSID is not set",
+    "# CONFIG_NET_CLS_CGROUP is not set",
+    "# CONFIG_CGROUP_NET_PRIO is not set",
+    "# CONFIG_IA32_EMULATION is not set",
+    "# CONFIG_9P_FS is not set",
+    "# CONFIG_NET_9P is not set",
+    "# CONFIG_SECURITY_SELINUX is not set",
+    "# CONFIG_NF_CONNTRACK_FTP is not set",
+    "# CONFIG_NF_CONNTRACK_IRC is not set",
+    "# CONFIG_NF_CONNTRACK_SIP is not set",
+    "# CONFIG_X86_MSR is not set",
+    "# CONFIG_X86_CPUID is not set",
+    "# CONFIG_X86_IOPL_IOPERM is not set",
+    "# CONFIG_MODIFY_LDT_SYSCALL is not set",
+    "# CONFIG_BINFMT_MISC is not set",
+    "# CONFIG_DEVPORT is not set",
     "# CONFIG_LEGACY_VSYSCALL_XONLY is not set",
 ]
 for req_line in required_kconfig_lines:
@@ -157,7 +191,27 @@ forbidden_enabled = [
     "CONFIG_WIRELESS",
     "CONFIG_FB",
     "CONFIG_VT",
-    "CONFIG_CGROUP_V1",
+    "CONFIG_MEMCG_V1",
+    "CONFIG_CPUSETS_V1",
+    "CONFIG_CGROUP_DEBUG",
+    "CONFIG_CGROUP_DEVICE",
+    "CONFIG_CGROUP_NET_CLASSID",
+    "CONFIG_NET_CLS_CGROUP",
+    "CONFIG_CGROUP_NET_PRIO",
+    "CONFIG_IA32_EMULATION",
+    "CONFIG_SLAB_MERGE_DEFAULT",
+    "CONFIG_9P_FS",
+    "CONFIG_NET_9P",
+    "CONFIG_SECURITY_SELINUX",
+    "CONFIG_NF_CONNTRACK_FTP",
+    "CONFIG_NF_CONNTRACK_IRC",
+    "CONFIG_NF_CONNTRACK_SIP",
+    "CONFIG_X86_MSR",
+    "CONFIG_X86_CPUID",
+    "CONFIG_X86_IOPL_IOPERM",
+    "CONFIG_MODIFY_LDT_SYSCALL",
+    "CONFIG_BINFMT_MISC",
+    "CONFIG_DEVPORT",
     "CONFIG_MODULES",
     "CONFIG_MAGIC_SYSRQ",
     "CONFIG_KEXEC",
@@ -178,6 +232,29 @@ for sym in forbidden_enabled:
     if val not in (None, "n"):
         fail("kernel-forbidden", f"forbidden option '{sym}={val}' present in {kconfig_path}")
 
+# 2b. Validate optional signed-modules overlay profile (for fike/monangar#7 sysext)
+if not os.path.isfile(kconfig_mod_path):
+    fail("kernel-signed-modules", f"missing signed-modules overlay fragment at {kconfig_mod_path}")
+else:
+    mod_lines = {
+        ln.strip()
+        for ln in open(kconfig_mod_path, "r", encoding="utf-8")
+        if ln.strip()
+    }
+    for req_mod_line in (
+        "CONFIG_MODULES=y",
+        "CONFIG_MODULE_SIG=y",
+        "CONFIG_MODULE_SIG_FORCE=y",
+        "CONFIG_MODULE_SIG_ALL=y",
+        "CONFIG_MODULE_SIG_SHA512=y",
+        'CONFIG_MODULE_SIG_HASH="sha512"',
+        "CONFIG_STRICT_MODULE_RWX=y",
+        "# CONFIG_MODULE_UNLOAD is not set",
+        "# CONFIG_MODVERSIONS is not set",
+    ):
+        if req_mod_line not in mod_lines:
+            fail("kernel-signed-modules", f"missing exact directive '{req_mod_line}' in {kconfig_mod_path}")
+
 # 3. Exact token check for immutable UKI cmdline
 print(f"==> Verifying immutable UKI cmdline ({cmdline_path})")
 cmd_tokens = set()
@@ -196,12 +273,18 @@ for tok in (
     "cgroup_no_v1=all",
     "page_alloc.shuffle=1",
     "vsyscall=none",
+    "slab_nomerge",
+    "efi=disable_early_pci_dma",
+    "iommu.passthrough=0",
+    "iommu.strict=1",
+    "oops=panic",
+    "panic=10",
     "ro",
 ):
     if tok not in cmd_tokens:
         fail("cmdline-required", f"missing exact token '{tok}' in {cmdline_path}")
 
-# 4. Deterministic A/B GPT partitions with fixed disk & partition UUIDs
+# 4. Deterministic A/B GPT partitions with fixed disk/partition UUIDs, type GUIDs, and sizes
 print(f"==> Verifying A/B GPT partition layout ({sfdisk_path})")
 uuid_re = r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 sfdisk_lines = [
@@ -214,12 +297,44 @@ if "label: gpt" not in sfdisk_lines:
 if not any(re.match(rf"^label-id:\s*{uuid_re}$", ln) for ln in sfdisk_lines):
     fail("partition-required", f"missing fixed GPT 'label-id:' UUID in {sfdisk_path}")
 
-for label in ("ESP", "root-a", "verity-a", "root-b", "verity-b", "state"):
+expected_parts = {
+    "ESP": ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", 512),
+    "root-a": ("4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", 2048),
+    "verity-a": ("2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5", 64),
+    "root-b": ("4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", 2048),
+    "verity-b": ("2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5", 64),
+    "state": ("CA7D7CCB-63ED-4C53-861C-1742536059CC", None),
+}
+fixed_total_mib = 0
+for label, (expected_type, min_mib) in expected_parts.items():
     matching = [ln for ln in sfdisk_lines if f'name="{label}"' in ln]
     if len(matching) != 1:
         fail("partition-required", f"expected exactly 1 partition named '{label}' in {sfdisk_path}")
-    elif not re.search(rf"\buuid={uuid_re}\b", matching[0]):
+        continue
+    row = matching[0]
+    if not re.search(rf"\buuid={uuid_re}\b", row):
         fail("partition-required", f"partition '{label}' missing fixed deterministic uuid= in {sfdisk_path}")
+    m_type = re.search(rf"\btype=({uuid_re})\b", row)
+    if not m_type or m_type.group(1).upper() != expected_type:
+        fail("partition-required", f"partition '{label}' must declare type={expected_type} in {sfdisk_path}")
+    if min_mib is not None:
+        m_size = re.search(r"\bsize=([0-9]+)([MG])\b", row)
+        if not m_size:
+            fail("partition-required", f"partition '{label}' missing explicit size= in {sfdisk_path}")
+        else:
+            sz_mib = int(m_size.group(1)) * (1024 if m_size.group(2) == "G" else 1)
+            fixed_total_mib += sz_mib
+            if sz_mib < min_mib:
+                fail("partition-required", f"partition '{label}' size {sz_mib} MiB < {min_mib} MiB minimum")
+
+default_disk_mib = 8 * 1024
+gpt_overhead_mib = 2
+remaining_state_mib = default_disk_mib - fixed_total_mib - gpt_overhead_mib
+if remaining_state_mib < 3072:
+    fail(
+        "partition-required",
+        f"default 8 GiB disk leaves only {remaining_state_mib} MiB for 'state' (< 3072 MiB required)",
+    )
 
 # 5. Structured TOML parsing of rootfs-manifest.toml
 print(f"==> Verifying rootfs manifest ({manifest_path})")

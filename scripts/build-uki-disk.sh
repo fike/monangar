@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Assembles a deterministically signed UKI and rootless GPT A/B disk image (ESP + EROFS + dm-verity).
+# Assembles deterministically signed Slot A/B UKIs + systemd-boot and rootless GPT A/B disk image.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +10,7 @@ DRY_RUN=0
 FORMAT_STATE=0
 STATE_SEED_DIR=""
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
+DISK_SIZE_GIB="${IBITUS_DISK_SIZE_GIB:-8}"
 KERNEL=""
 EROFS=""
 VERITY=""
@@ -19,6 +20,7 @@ UEFI_KEY=""
 UEFI_CERT=""
 EXTRA_CMDLINE="console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off"
 EFI_STUB="${IBITUS_EFI_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
+SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-bootx64.efi}"
 
 usage() {
     cat <<EOF
@@ -26,9 +28,10 @@ Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] --ke
            --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
-Builds a deterministic signed Unified Kernel Image (UKI) embedding fail-closed
-dm-mod.create verity parameters (restart_on_corruption) and packs ESP, root-a (EROFS),
-verity-a, and optional deterministic ext4 state into a 5 GiB GPT A/B disk image without root.
+Builds deterministically signed Unified Kernel Images (Slot A and Slot B) embedding fail-closed
+PARTUUID dm-mod.create verity parameters (restart_on_corruption) plus signed systemd-boot, and
+packs ESP, root-a/verity-a, root-b/verity-b, and optional full-partition ext4 state into an
+8 GiB sparse GPT A/B disk image without root.
 EOF
 }
 
@@ -123,13 +126,17 @@ if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --source-date-epoch / SOURCE_DATE_EPOCH must be an integer, got '${SOURCE_DATE_EPOCH}'" >&2
     exit 2
 fi
+if ! [[ "${DISK_SIZE_GIB}" =~ ^[0-9]+$ ]] || [ "${DISK_SIZE_GIB}" -lt 8 ]; then
+    echo "ERROR: IBITUS_DISK_SIZE_GIB must be an integer >= 8, got '${DISK_SIZE_GIB}'" >&2
+    exit 2
+fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would validate ${VERITY_ENV} strictly and verify --extra-cmdline safety"
-    echo "[dry-run] Would compose UKI cmdline from kernel/cmdline.txt + dm-mod.create (restart_on_corruption) -> ${OUT_DIR}/ibitus-slot-a.efi"
-    echo "[dry-run] Would deterministically sign UKI Authenticode PKCS#7 (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}) and verify with sbverify"
-    echo "[dry-run] Would inspect .cmdline section via ukify inspect to assert dm-mod.create quoting + restart_on_corruption"
-    echo "[dry-run] Would create deterministic 5 GiB GPT image via sfdisk < image/partitions-ab.sfdisk and populate ESP/root-a/verity-a/ext4 rootlessly"
+    echo "[dry-run] Would validate ${VERITY_ENV} strictly and enforce --extra-cmdline allowlist (console=, ip=, loglevel=)"
+    echo "[dry-run] Would compose Slot A/B UKIs with PARTUUID dm-mod.waitfor + dm-mod.create (restart_on_corruption) -> ${OUT_DIR}/ibitus-slot-{a,b}.efi"
+    echo "[dry-run] Would deterministically sign systemd-boot + Slot A/B UKIs (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}) and verify with sbverify"
+    echo "[dry-run] Would inspect .cmdline sections via ukify inspect with strict normalized token validation"
+    echo "[dry-run] Would create deterministic ${DISK_SIZE_GIB} GiB GPT image via sfdisk < image/partitions-ab.sfdisk and populate ESP/root-{a,b}/verity-{a,b}/ext4 rootlessly"
     exit 0
 fi
 
@@ -142,6 +149,10 @@ done
 
 if [ ! -f "${EFI_STUB}" ]; then
     echo "ERROR: systemd-boot EFI stub not found at ${EFI_STUB}" >&2
+    exit 1
+fi
+if [ ! -f "${SYSTEMD_BOOT_EFI}" ]; then
+    echo "ERROR: systemd-boot binary not found at ${SYSTEMD_BOOT_EFI}" >&2
     exit 1
 fi
 
@@ -161,18 +172,26 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
+PARTITIONS_FILE="${REPO_ROOT}/image/partitions-ab.sfdisk"
+CMDLINE_FILE="${REPO_ROOT}/kernel/cmdline.txt"
+
 DATA_BLOCKS=0
 NUM_SECTORS=0
 HASH_START_BLOCK=0
 ROOT_HASH=""
 SALT=""
+ROOT_A_UUID=""
+VERITY_A_UUID=""
+ROOT_B_UUID=""
+VERITY_B_UUID=""
+
 eval "$(
-    /usr/bin/python3 - "${VERITY_ENV}" "${EXTRA_CMDLINE}" <<'PY'
+    /usr/bin/python3 - "${VERITY_ENV}" "${EXTRA_CMDLINE}" "${PARTITIONS_FILE}" <<'PY'
 import re
 import shlex
 import sys
 
-verity_path, extra_cmdline = sys.argv[1:3]
+verity_path, extra_cmdline, partitions_path = sys.argv[1:4]
 expected_ints = {"DATA_BLOCKS", "NUM_SECTORS", "HASH_START_BLOCK"}
 expected_hex64 = {"ROOT_HASH", "SALT"}
 allowed_keys = expected_ints | expected_hex64
@@ -200,74 +219,80 @@ missing = sorted(allowed_keys - set(parsed))
 if missing:
     raise SystemExit(f"ERROR: {verity_path} missing required variable(s): {', '.join(missing)}")
 
-for bad_ch in ("\n", "\r", "\x00", "'", '"', "`", "$", ";", "|", "&", ">", "<"):
+# Strict normalized allowlist matching Linux kernel/params.c ('-' and '_' equivalence).
+for bad_ch in ("\n", "\r", "\x00", "'", '"', "`", "$", ";", "|", "&", ">", "<", "\\"):
     if bad_ch in extra_cmdline:
         raise SystemExit(f"ERROR: forbidden shell character {bad_ch!r} in --extra-cmdline")
 
-forbidden_prefixes = (
-    "init=",
-    "root=",
-    "dm-mod.create=",
-    "lockdown=",
-    "lsm=",
-    "selinux=",
-    "apparmor=",
-    "cgroup_no_v1=",
-    "sysctl.kernel.io_uring_disabled=",
-    "vsyscall=",
-    "page_alloc.shuffle=",
-    "mitigations=",
-    "slub_debug=",
-)
-forbidden_exact = {"rw", "single", "emergency", "rescue", "rd.break", "nokaslr"}
-
+allowlist = {
+    "console": re.compile(r"^[A-Za-z0-9,._:/-]+$"),
+    "ip": re.compile(r"^[A-Za-z0-9.:,/_-]+$"),
+    "loglevel": re.compile(r"^[0-7]$"),
+}
 for tok in extra_cmdline.split():
-    low = tok.lower()
-    if low in forbidden_exact or any(low.startswith(p) for p in forbidden_prefixes):
-        raise SystemExit(f"ERROR: forbidden security-override token {tok!r} in --extra-cmdline")
+    if "=" not in tok:
+        raise SystemExit(f"ERROR: bare flag {tok!r} disallowed in --extra-cmdline (only console=, ip=, loglevel=)")
+    raw_key, val = tok.split("=", 1)
+    norm_key = raw_key.lower().replace("-", "_")
+    pat = allowlist.get(norm_key)
+    if pat is None:
+        raise SystemExit(f"ERROR: disallowed kernel parameter {raw_key!r} in --extra-cmdline (allowed: console, ip, loglevel)")
+    if not val or not pat.fullmatch(val):
+        raise SystemExit(f"ERROR: invalid value {val!r} for allowed parameter {raw_key!r} in --extra-cmdline")
+
+uuid_re = re.compile(r"\buuid=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b")
+part_uuids = {}
+with open(partitions_path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        for env_name, label in [
+            ("ROOT_A_UUID", "root-a"),
+            ("VERITY_A_UUID", "verity-a"),
+            ("ROOT_B_UUID", "root-b"),
+            ("VERITY_B_UUID", "verity-b"),
+        ]:
+            if f'name="{label}"' in line:
+                m = uuid_re.search(line)
+                if not m:
+                    raise SystemExit(f"ERROR: partition '{label}' missing uuid= in {partitions_path}")
+                part_uuids[env_name] = m.group(1).lower()
+
+for env_name in ("ROOT_A_UUID", "VERITY_A_UUID", "ROOT_B_UUID", "VERITY_B_UUID"):
+    if env_name not in part_uuids:
+        raise SystemExit(f"ERROR: missing deterministic UUID for {env_name} in {partitions_path}")
+    parsed[env_name] = part_uuids[env_name]
 
 for k, v in sorted(parsed.items()):
     print(f"{k}={shlex.quote(v)}")
 PY
 )"
 
-CMDLINE_FILE="${REPO_ROOT}/kernel/cmdline.txt"
-PARTITIONS_FILE="${REPO_ROOT}/image/partitions-ab.sfdisk"
 BASE_CMDLINE="$(grep -vE '^[[:space:]]*(#|$)' "${CMDLINE_FILE}" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
 
-DM_TABLE="verity-root,,,ro, 0 ${NUM_SECTORS} verity 1 /dev/vda2 /dev/vda3 4096 4096 ${DATA_BLOCKS} ${HASH_START_BLOCK} sha256 ${ROOT_HASH} ${SALT} 1 restart_on_corruption"
-FULL_CMDLINE="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.create=\"${DM_TABLE}\" root=/dev/dm-0 rootfstype=erofs rootwait ${EXTRA_CMDLINE}"
-
 mkdir -p "${OUT_DIR}"
-CMDLINE_TMP="${OUT_DIR}/uki-cmdline.txt"
 OS_RELEASE_TMP="${OUT_DIR}/os-release"
-UKI_RAW="${OUT_DIR}/ibitus-slot-a.unsigned.efi"
-UKI_OUT="${OUT_DIR}/ibitus-slot-a.efi"
-UKI_P7="${OUT_DIR}/ibitus-slot-a.p7"
+UKI_OUT_A="${OUT_DIR}/ibitus-slot-a.efi"
+UKI_OUT_B="${OUT_DIR}/ibitus-slot-b.efi"
+BOOT_SIGNED="${OUT_DIR}/systemd-bootx64.signed.efi"
 ESP_IMG="${OUT_DIR}/esp.img"
 ESP_STAGE="${OUT_DIR}/esp-stage"
 DISK_IMG="${OUT_DIR}/ibitus-disk.img"
 
-rm -f "${UKI_RAW}" "${UKI_OUT}" "${UKI_P7}"
-printf '%s\n' "${FULL_CMDLINE}" > "${CMDLINE_TMP}"
 cat > "${OS_RELEASE_TMP}" <<EOF
 NAME="IbitusOS"
 ID=ibitusos
-VERSION_ID="0.1.0-poc1"
-PRETTY_NAME="IbitusOS 0.1.0 (PoC-1)"
+VERSION_ID="0.2.0"
+PRETTY_NAME="IbitusOS 0.2.0"
 EOF
 
-echo "==> Building UKI (${UKI_OUT})"
-# Invoke /usr/bin/python3 explicitly so user shims (e.g. pyenv) do not shadow system python3-pefile.
-/usr/bin/python3 /usr/bin/ukify build \
-    --linux="${KERNEL}" \
-    --cmdline="@${CMDLINE_TMP}" \
-    --os-release="@${OS_RELEASE_TMP}" \
-    --stub="${EFI_STUB}" \
-    --output="${UKI_RAW}"
+sign_pe_deterministic() {
+    local in_efi="$1"
+    local out_efi="$2"
+    local p7_tmp="${out_efi}.p7"
 
-# Pin PE COFF header TimeDateStamp to SOURCE_DATE_EPOCH before Authenticode hashing.
-/usr/bin/python3 - "${UKI_RAW}" "${SOURCE_DATE_EPOCH}" <<'PY'
+    /usr/bin/python3 - "${in_efi}" "${SOURCE_DATE_EPOCH}" <<'PY'
 import sys
 import pefile
 
@@ -279,10 +304,7 @@ pe.write(efi_path)
 pe.close()
 PY
 
-echo "==> Deterministically signing UKI Authenticode PKCS#7 (epoch=${SOURCE_DATE_EPOCH}) and verifying"
-# Construct a reproducible Authenticode SignedData signature with pinned signingTime so identical
-# inputs yield identical PE binaries without disabling UEFI Secure Boot verification.
-/usr/bin/python3 - "${UKI_RAW}" "${UEFI_KEY}" "${UEFI_CERT}" "${UKI_P7}" "${SOURCE_DATE_EPOCH}" <<'PY'
+    /usr/bin/python3 - "${in_efi}" "${UEFI_KEY}" "${UEFI_CERT}" "${p7_tmp}" "${SOURCE_DATE_EPOCH}" <<'PY'
 import datetime
 import hashlib
 import subprocess
@@ -400,22 +422,135 @@ with open(out_p7, "wb") as fh:
     fh.write(der_tlv(0x30, oid_signed_data + der_tlv(0xA0, signed_data)))
 PY
 
-cp -f "${UKI_RAW}" "${UKI_OUT}"
-sbattach --attach "${UKI_P7}" "${UKI_OUT}"
-rm -f "${UKI_RAW}" "${UKI_P7}" "${UKI_P7}.raw"
-sbverify --cert "${UEFI_CERT}" "${UKI_OUT}"
+    cp -f "${in_efi}" "${out_efi}"
+    sbattach --attach "${p7_tmp}" "${out_efi}"
+    rm -f "${p7_tmp}" "${p7_tmp}.raw"
+    sbverify --cert "${UEFI_CERT}" "${out_efi}"
+}
 
-echo "==> Verifying .cmdline section inside UKI"
-inspected="$(/usr/bin/python3 /usr/bin/ukify inspect "${UKI_OUT}")"
-if ! grep -Fq 'dm-mod.create="verity-root' <<< "${inspected}" || ! grep -Fq 'restart_on_corruption' <<< "${inspected}"; then
-    echo "ERROR: UKI .cmdline missing quoted dm-mod.create table or restart_on_corruption" >&2
-    printf '%s\n' "${inspected}" >&2
-    exit 1
-fi
+build_and_verify_slot_uki() {
+    local slot="$1"
+    local root_uuid="$2"
+    local verity_uuid="$3"
+    local uki_out="$4"
+    local cmdline_tmp="${OUT_DIR}/uki-cmdline-${slot}.txt"
+    local uki_raw="${OUT_DIR}/ibitus-slot-${slot}.unsigned.efi"
 
-echo "==> Partitioning 5 GiB sparse GPT disk (${DISK_IMG})"
+    local dm_waitfor="PARTUUID=${root_uuid},PARTUUID=${verity_uuid}"
+    local dm_table="verity-root,,,ro, 0 ${NUM_SECTORS} verity 1 PARTUUID=${root_uuid} PARTUUID=${verity_uuid} 4096 4096 ${DATA_BLOCKS} ${HASH_START_BLOCK} sha256 ${ROOT_HASH} ${SALT} 1 restart_on_corruption"
+    local full_cmdline="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.waitfor=${dm_waitfor} dm-mod.create=\"${dm_table}\" root=/dev/dm-0 rootfstype=erofs rootwait ${EXTRA_CMDLINE}"
+
+    rm -f "${uki_raw}" "${uki_out}"
+    printf '%s\n' "${full_cmdline}" > "${cmdline_tmp}"
+
+    echo "==> Building signed Slot ${slot^^} UKI (${uki_out})"
+    /usr/bin/python3 /usr/bin/ukify build \
+        --linux="${KERNEL}" \
+        --cmdline="@${cmdline_tmp}" \
+        --os-release="@${OS_RELEASE_TMP}" \
+        --stub="${EFI_STUB}" \
+        --output="${uki_raw}"
+
+    sign_pe_deterministic "${uki_raw}" "${uki_out}"
+    rm -f "${uki_raw}"
+
+    local inspected
+    inspected="$(/usr/bin/python3 /usr/bin/ukify inspect "${uki_out}")"
+    /usr/bin/python3 - "${inspected}" "${BASE_CMDLINE}" "${dm_waitfor}" "${root_uuid}" "${verity_uuid}" "${ROOT_HASH}" "${SALT}" <<'PY'
+import shlex
+import sys
+
+inspected, base_cmdline, expected_waitfor, root_uuid, verity_uuid, root_hash, salt = sys.argv[1:8]
+
+cmdline_text = None
+lines = inspected.splitlines()
+for idx, line in enumerate(lines):
+    if line.strip() == ".cmdline:":
+        for sub_idx in range(idx + 1, len(lines)):
+            sub = lines[sub_idx]
+            s = sub.strip()
+            if s.startswith("text:"):
+                inline = s[len("text:"):].strip()
+                if inline:
+                    cmdline_text = inline
+                else:
+                    text_indent = len(sub) - len(sub.lstrip())
+                    parts = []
+                    for cont in lines[sub_idx + 1 :]:
+                        if not cont.strip():
+                            continue
+                        if len(cont) - len(cont.lstrip()) <= text_indent:
+                            break
+                        parts.append(cont.strip())
+                    cmdline_text = " ".join(parts)
+                break
+            if s.startswith(".") and s.endswith(":"):
+                break
+        break
+
+if not cmdline_text:
+    raise SystemExit(f"ERROR: failed to extract .cmdline text from ukify inspect:\n{inspected}")
+
+tokens = shlex.split(cmdline_text)
+token_set = set(tokens)
+required_tokens = set(base_cmdline.split()) | {
+    "init=/usr/libexec/ibitus/ipisd",
+    "root=/dev/dm-0",
+    "rootfstype=erofs",
+    "rootwait",
+}
+missing = sorted(required_tokens - token_set)
+if missing:
+    raise SystemExit(f"ERROR: UKI .cmdline missing required security token(s): {missing}")
+
+norm_counts: dict[str, list[str]] = {}
+for tok in tokens:
+    if "=" in tok:
+        k, v = tok.split("=", 1)
+        nk = k.lower().replace("-", "_")
+        norm_counts.setdefault(nk, []).append(v)
+
+for nk, vals in norm_counts.items():
+    if len(vals) > 1:
+        raise SystemExit(f"ERROR: duplicate normalized kernel parameter '{nk}' in UKI .cmdline: {vals}")
+
+forbidden_keys = {"selinux", "apparmor", "mitigations", "slub_debug", "nokaslr"}
+bad = sorted(forbidden_keys & set(norm_counts))
+if bad:
+    raise SystemExit(f"ERROR: forbidden override parameter(s) in UKI .cmdline: {bad}")
+
+waitfors = norm_counts.get("dm_mod.waitfor", [])
+if waitfors != [expected_waitfor]:
+    raise SystemExit(f"ERROR: expected dm-mod.waitfor={expected_waitfor!r}, got {waitfors!r}")
+
+creates = norm_counts.get("dm_mod.create", [])
+if len(creates) != 1:
+    raise SystemExit(f"ERROR: expected exactly 1 dm-mod.create parameter, got {creates!r}")
+ct = creates[0]
+for needle in (
+    "verity-root,,,ro,",
+    f"PARTUUID={root_uuid}",
+    f"PARTUUID={verity_uuid}",
+    root_hash,
+    salt,
+    "restart_on_corruption",
+):
+    if needle not in ct:
+        raise SystemExit(f"ERROR: UKI dm-mod.create missing {needle!r}: {ct!r}")
+PY
+}
+
+build_and_verify_slot_uki "a" "${ROOT_A_UUID}" "${VERITY_A_UUID}" "${UKI_OUT_A}"
+build_and_verify_slot_uki "b" "${ROOT_B_UUID}" "${VERITY_B_UUID}" "${UKI_OUT_B}"
+
+echo "==> Deterministically signing systemd-boot (${SYSTEMD_BOOT_EFI})"
+cp -f "${SYSTEMD_BOOT_EFI}" "${BOOT_SIGNED}.unsigned"
+sign_pe_deterministic "${BOOT_SIGNED}.unsigned" "${BOOT_SIGNED}"
+rm -f "${BOOT_SIGNED}.unsigned"
+
+echo "==> Partitioning ${DISK_SIZE_GIB} GiB sparse GPT disk (${DISK_IMG})"
 rm -f "${DISK_IMG}"
-truncate -s 5G "${DISK_IMG}"
+truncate -s "${DISK_SIZE_GIB}G" "${DISK_IMG}"
 sfdisk "${DISK_IMG}" < "${PARTITIONS_FILE}" >/dev/null
 
 ESP_START=0
@@ -424,6 +559,10 @@ ROOT_A_START=0
 ROOT_A_SECTORS=0
 VERITY_A_START=0
 VERITY_A_SECTORS=0
+ROOT_B_START=0
+ROOT_B_SECTORS=0
+VERITY_B_START=0
+VERITY_B_SECTORS=0
 STATE_START=0
 STATE_SECTORS=0
 eval "$(
@@ -431,7 +570,14 @@ eval "$(
 import json, sys
 data = json.load(sys.stdin)
 parts = {p["name"]: p for p in data["partitiontable"]["partitions"] if "name" in p}
-for key, label in [("ESP", "ESP"), ("ROOT_A", "root-a"), ("VERITY_A", "verity-a"), ("STATE", "state")]:
+for key, label in [
+    ("ESP", "ESP"),
+    ("ROOT_A", "root-a"),
+    ("VERITY_A", "verity-a"),
+    ("ROOT_B", "root-b"),
+    ("VERITY_B", "verity-b"),
+    ("STATE", "state"),
+]:
     p = parts[label]
     start = int(p["start"])
     size = int(p["size"])
@@ -442,40 +588,55 @@ for key, label in [("ESP", "ESP"), ("ROOT_A", "root-a"), ("VERITY_A", "verity-a"
 
 erofs_bytes="$(stat -c '%s' "${EROFS}")"
 verity_bytes="$(stat -c '%s' "${VERITY}")"
+STATE_BYTES=$((STATE_SECTORS * 512))
+MIN_STATE_BYTES=$((3 * 1024 * 1024 * 1024))
 if [ "${erofs_bytes}" -gt $((ROOT_A_SECTORS * 512)) ]; then
     echo "ERROR: EROFS image (${erofs_bytes} B) exceeds root-a partition ($((ROOT_A_SECTORS * 512)) B)" >&2
     exit 1
 fi
-if [ "${verity_bytes}" -gt $((VERITY_A_SECTORS * 512)) ]; then
-    echo "ERROR: verity hash tree (${verity_bytes} B) exceeds verity-a partition ($((VERITY_A_SECTORS * 512)) B)" >&2
+if [ "${erofs_bytes}" -gt $((ROOT_B_SECTORS * 512)) ]; then
+    echo "ERROR: EROFS image (${erofs_bytes} B) exceeds root-b partition ($((ROOT_B_SECTORS * 512)) B)" >&2
+    exit 1
+fi
+if [ "${verity_bytes}" -gt $((VERITY_A_SECTORS * 512)) ] || [ "${verity_bytes}" -gt $((VERITY_B_SECTORS * 512)) ]; then
+    echo "ERROR: verity hash tree (${verity_bytes} B) exceeds verity partition size" >&2
+    exit 1
+fi
+if [ "${STATE_BYTES}" -lt "${MIN_STATE_BYTES}" ]; then
+    echo "ERROR: state partition (${STATE_BYTES} B) smaller than required 3 GiB floor" >&2
     exit 1
 fi
 
-echo "==> Building deterministic FAT32 ESP (${ESP_SECTORS} sectors) and writing GPT partitions"
+echo "==> Building deterministic FAT32 ESP with systemd-boot + Slot A/B UKIs (${ESP_SECTORS} sectors)"
 rm -rf "${ESP_STAGE}" "${ESP_IMG}"
-mkdir -p "${ESP_STAGE}/EFI/BOOT"
-cp -f "${UKI_OUT}" "${ESP_STAGE}/EFI/BOOT/BOOTX64.EFI"
-touch -d "@${SOURCE_DATE_EPOCH}" "${ESP_STAGE}/EFI/BOOT/BOOTX64.EFI" "${ESP_STAGE}/EFI/BOOT" "${ESP_STAGE}/EFI" "${ESP_STAGE}"
+mkdir -p "${ESP_STAGE}/EFI/BOOT" "${ESP_STAGE}/EFI/systemd" "${ESP_STAGE}/EFI/Linux" "${ESP_STAGE}/loader"
+cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/BOOT/BOOTX64.EFI"
+cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/systemd/systemd-bootx64.efi"
+cp -f "${UKI_OUT_A}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-a.efi"
+cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b.efi"
+cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
+default ibitus-slot-a.efi
+timeout 0
+editor no
+console-mode keep
+EOF
+find "${ESP_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 truncate -s $((ESP_SECTORS * 512)) "${ESP_IMG}"
 mkfs.vfat -F 32 --invariant -i 49424954 -n "IBITUSESP" "${ESP_IMG}" >/dev/null
-mcopy -s -m -i "${ESP_IMG}" "${ESP_STAGE}/EFI" ::/
-rm -rf "${ESP_STAGE}"
+mcopy -s -m -i "${ESP_IMG}" "${ESP_STAGE}/EFI" "${ESP_STAGE}/loader" ::/
+rm -rf "${ESP_STAGE}" "${BOOT_SIGNED}"
 
 dd if="${ESP_IMG}" of="${DISK_IMG}" bs=512 seek="${ESP_START}" conv=notrunc status=none
 dd if="${EROFS}" of="${DISK_IMG}" bs=512 seek="${ROOT_A_START}" conv=notrunc status=none
 dd if="${VERITY}" of="${DISK_IMG}" bs=512 seek="${VERITY_A_START}" conv=notrunc status=none
+dd if="${EROFS}" of="${DISK_IMG}" bs=512 seek="${ROOT_B_START}" conv=notrunc status=none
+dd if="${VERITY}" of="${DISK_IMG}" bs=512 seek="${VERITY_B_START}" conv=notrunc status=none
 
 if [ "${FORMAT_STATE}" -eq 1 ]; then
     MKFS_EXT4="${MKFS_EXT4_BIN:-$(command -v mkfs.ext4 || echo /usr/sbin/mkfs.ext4)}"
     if [ ! -x "${MKFS_EXT4}" ]; then
         echo "ERROR: mkfs.ext4 not found (${MKFS_EXT4})" >&2
-        exit 1
-    fi
-    STATE_BYTES=$((STATE_SECTORS * 512))
-    STATE_EXT4_BYTES=$((128 * 1024 * 1024))
-    if [ "${STATE_EXT4_BYTES}" -gt "${STATE_BYTES}" ]; then
-        echo "ERROR: state partition (${STATE_BYTES} B) smaller than 128 MiB" >&2
         exit 1
     fi
     STATE_SEED="${OUT_DIR}/state-seed"
@@ -490,7 +651,7 @@ if [ "${FORMAT_STATE}" -eq 1 ]; then
         cp -a "${STATE_SEED_DIR}/." "${STATE_SEED}/"
     fi
     find "${STATE_SEED}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
-    truncate -s "${STATE_EXT4_BYTES}" "${STATE_IMG}"
+    truncate -s "${STATE_BYTES}" "${STATE_IMG}"
     E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH}" "${MKFS_EXT4}" -q -F \
         -U 66666666-7777-4888-8999-aaaaaaaaaaaa \
         -E hash_seed=66666666-7777-4888-8999-aaaaaaaaaaaa \
@@ -498,8 +659,25 @@ if [ "${FORMAT_STATE}" -eq 1 ]; then
         -L "ibitus-state" \
         -d "${STATE_SEED}" \
         "${STATE_IMG}" >/dev/null
-    dd if="${STATE_IMG}" of="${DISK_IMG}" bs=512 seek="${STATE_START}" conv=notrunc status=none
-    echo "Formatted deterministic ext4 state partition on GPT partition 6 (${STATE_EXT4_BYTES} B)"
+    /usr/bin/python3 - "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}" <<'PY'
+import sys
+
+src_path, dst_path, start_sector = sys.argv[1], sys.argv[2], int(sys.argv[3])
+base_off = start_sector * 512
+chunk_size = 1024 * 1024
+zeros = b"\x00" * chunk_size
+off = 0
+with open(src_path, "rb") as src, open(dst_path, "r+b") as dst:
+    while True:
+        buf = src.read(chunk_size)
+        if not buf:
+            break
+        if (buf != zeros) if len(buf) == chunk_size else any(buf):
+            dst.seek(base_off + off)
+            dst.write(buf)
+        off += len(buf)
+PY
+    echo "Formatted deterministic full-partition ext4 state on GPT partition 6 (${STATE_BYTES} B)"
 fi
 
-echo "Assembled signed UKI + GPT A/B disk image: ${DISK_IMG}"
+echo "Assembled signed systemd-boot + Slot A/B UKI + GPT A/B disk image: ${DISK_IMG}"

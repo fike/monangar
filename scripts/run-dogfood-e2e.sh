@@ -723,12 +723,34 @@ p = parts["state"]
 print(p["start"], p["size"])
 '
 )
-ext4_sectors=$((128 * 1024 * 1024 / 512))
-if [ "${state_sectors}" -lt "${ext4_sectors}" ]; then
-    echo "ERROR: state partition (${state_sectors} sectors) smaller than 128 MiB" >&2
+min_state_sectors=$((3 * 1024 * 1024 * 2))
+if [ "${state_sectors}" -lt "${min_state_sectors}" ]; then
+    echo "ERROR: state partition (${state_sectors} sectors) smaller than 3 GiB" >&2
     exit 1
 fi
-dd if="${OUT_DIR}/ibitus-disk.img" of="${STATE_DUMP}" bs=512 skip="${state_start}" count="${ext4_sectors}" status=none
+python3 - "${OUT_DIR}/ibitus-disk.img" "${STATE_DUMP}" "${state_start}" "${state_sectors}" <<'PY'
+import sys
+
+src_path, dst_path, start_sec, count_sec = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+total = count_sec * 512
+chunk_size = 1024 * 1024
+zeros = b"\x00" * chunk_size
+remaining = total
+off = 0
+with open(src_path, "rb") as src, open(dst_path, "wb") as dst:
+    dst.truncate(total)
+    src.seek(start_sec * 512)
+    while remaining > 0:
+        n = min(chunk_size, remaining)
+        buf = src.read(n)
+        if not buf:
+            break
+        if (buf != zeros) if len(buf) == chunk_size else any(buf):
+            dst.seek(off)
+            dst.write(buf)
+        off += len(buf)
+        remaining -= len(buf)
+PY
 DEBUGFS_BIN="$(command -v debugfs || echo /usr/sbin/debugfs)"
 sealed_stat="$("${DEBUGFS_BIN}" -R "stat /aron/jwt-signer.sealed" "${STATE_DUMP}" 2>&1)"
 if ! grep -Eq 'Size:[[:space:]]+[1-9][0-9]*' <<< "${sealed_stat}"; then
