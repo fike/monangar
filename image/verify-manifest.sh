@@ -396,6 +396,10 @@ if sys_cotes.get("pid1") != "/usr/libexec/ibitus/ipisd":
     fail("manifest-required", "system_cotes.pid1 must be /usr/libexec/ibitus/ipisd")
 if not isinstance(sys_cotes.get("daemons"), list) or not sys_cotes["daemons"]:
     fail("manifest-required", "system_cotes.daemons must be non-empty")
+else:
+    for req_daemon in ("/usr/libexec/ibitus/ntp-daemon", "/usr/libexec/ibitus/ntp-ctl"):
+        if req_daemon not in sys_cotes["daemons"]:
+            fail("manifest-required", f"system_cotes.daemons missing '{req_daemon}'")
 
 forbidden_paths = set(manifest.get("policy", {}).get("forbidden_paths", []))
 for required_forbid in ("/bin/sh", "/usr/sbin/sshd", "/usr/bin/sudo", "/etc/passwd"):

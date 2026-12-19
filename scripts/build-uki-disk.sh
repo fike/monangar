@@ -9,6 +9,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRY_RUN=0
 FORMAT_STATE=0
 STATE_SEED_DIR=""
+LUKS_KEYFILE=""
+DAY0_SEED=""
+SLOT_B_TRIES=0
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 DISK_SIZE_GIB="${IBITUS_DISK_SIZE_GIB:-8}"
 KERNEL=""
@@ -24,14 +27,15 @@ SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-b
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] --kernel PATH --erofs PATH --verity PATH \\
+Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] [--luks-keyfile PATH] \\
+           [--day0-seed PATH] [--slot-b-tries N] --kernel PATH --erofs PATH --verity PATH \\
            --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
 Builds deterministically signed Unified Kernel Images (Slot A and Slot B) embedding fail-closed
 PARTUUID dm-mod.create verity parameters (restart_on_corruption) plus signed systemd-boot, and
-packs ESP, root-a/verity-a, root-b/verity-b, and optional full-partition ext4 state into an
-8 GiB sparse GPT A/B disk image without root.
+packs ESP (plus optional read-only Day-0 seed and Slot B boot counting), root-a/verity-a,
+root-b/verity-b, and optional ext4 or LUKS2 state into an 8 GiB sparse GPT A/B disk image.
 EOF
 }
 
@@ -56,6 +60,21 @@ while [ "$#" -gt 0 ]; do
         --state-seed-dir)
             require_arg "$@"
             STATE_SEED_DIR="$2"
+            shift 2
+            ;;
+        --luks-keyfile)
+            require_arg "$@"
+            LUKS_KEYFILE="$2"
+            shift 2
+            ;;
+        --day0-seed)
+            require_arg "$@"
+            DAY0_SEED="$2"
+            shift 2
+            ;;
+        --slot-b-tries)
+            require_arg "$@"
+            SLOT_B_TRIES="$2"
             shift 2
             ;;
         --kernel)
@@ -141,6 +160,14 @@ if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
 fi
 if ! [[ "${DISK_SIZE_GIB}" =~ ^[0-9]+$ ]] || [ "${DISK_SIZE_GIB}" -lt 8 ]; then
     echo "ERROR: IBITUS_DISK_SIZE_GIB must be an integer >= 8, got '${DISK_SIZE_GIB}'" >&2
+    exit 2
+fi
+if ! [[ "${SLOT_B_TRIES}" =~ ^[0-9]+$ ]] || [ "${SLOT_B_TRIES}" -gt 10 ]; then
+    echo "ERROR: --slot-b-tries must be an integer in 0..=10, got '${SLOT_B_TRIES}'" >&2
+    exit 2
+fi
+if [ -n "${LUKS_KEYFILE}" ] && [ -n "${STATE_SEED_DIR}" ]; then
+    echo "ERROR: --luks-keyfile cannot be combined with --state-seed-dir (rootless LUKS2 header format only)" >&2
     exit 2
 fi
 
@@ -663,13 +690,36 @@ mkdir -p "${ESP_STAGE}/EFI/BOOT" "${ESP_STAGE}/EFI/systemd" "${ESP_STAGE}/EFI/Li
 cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/BOOT/BOOTX64.EFI"
 cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/systemd/systemd-bootx64.efi"
 cp -f "${UKI_OUT_A}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-a.efi"
-cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b.efi"
-cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
+if [ "${SLOT_B_TRIES}" -gt 0 ]; then
+    cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b+${SLOT_B_TRIES}.efi"
+    cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
+default ibitus-slot-*.efi
+timeout 0
+editor no
+console-mode keep
+EOF
+else
+    cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b.efi"
+    cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
 default ibitus-slot-a.efi
 timeout 0
 editor no
 console-mode keep
 EOF
+fi
+if [ -n "${DAY0_SEED}" ]; then
+    if [ -L "${DAY0_SEED}" ] || [ ! -f "${DAY0_SEED}" ]; then
+        echo "ERROR: --day0-seed must be a regular non-symlink file: '${DAY0_SEED}'" >&2
+        exit 1
+    fi
+    seed_size="$(stat -c '%s' "${DAY0_SEED}")"
+    if [ "${seed_size}" -eq 0 ] || [ "${seed_size}" -gt 65536 ]; then
+        echo "ERROR: --day0-seed size (${seed_size} B) must be within 1..=65536 bytes" >&2
+        exit 1
+    fi
+    mkdir -p "${ESP_STAGE}/EFI/ibitus"
+    install -m 0444 "${DAY0_SEED}" "${ESP_STAGE}/EFI/ibitus/day0-seed.json"
+fi
 find "${ESP_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 truncate -s $((ESP_SECTORS * 512)) "${ESP_IMG}"
@@ -683,7 +733,58 @@ dd if="${VERITY}" of="${DISK_IMG}" bs=512 seek="${VERITY_A_START}" conv=notrunc 
 dd if="${EROFS}" of="${DISK_IMG}" bs=512 seek="${ROOT_B_START}" conv=notrunc status=none
 dd if="${VERITY}" of="${DISK_IMG}" bs=512 seek="${VERITY_B_START}" conv=notrunc status=none
 
-if [ "${FORMAT_STATE}" -eq 1 ]; then
+if [ -n "${LUKS_KEYFILE}" ]; then
+    if [ -L "${LUKS_KEYFILE}" ] || [ ! -f "${LUKS_KEYFILE}" ] || [ ! -s "${LUKS_KEYFILE}" ]; then
+        echo "ERROR: --luks-keyfile must be a non-empty regular non-symlink file: '${LUKS_KEYFILE}'" >&2
+        exit 1
+    fi
+    CRYPTSETUP_BIN="${CRYPTSETUP_BIN:-$(command -v cryptsetup || echo /usr/sbin/cryptsetup)}"
+    if [ ! -x "${CRYPTSETUP_BIN}" ]; then
+        echo "ERROR: cryptsetup not found (${CRYPTSETUP_BIN})" >&2
+        exit 1
+    fi
+    STATE_IMG="${WORK_DIR}/state.luks2"
+    rm -f "${STATE_IMG}"
+    truncate -s "${STATE_BYTES}" "${STATE_IMG}"
+    "${CRYPTSETUP_BIN}" luksFormat \
+        --type luks2 \
+        --batch-mode \
+        --cipher aes-xts-plain64 \
+        --key-size 512 \
+        --hash sha256 \
+        --pbkdf pbkdf2 \
+        --pbkdf-force-iterations 1000 \
+        --uuid 66666666-7777-4888-8999-aaaaaaaaaaaa \
+        --label ibitus-state \
+        --key-file "${LUKS_KEYFILE}" \
+        "${STATE_IMG}" >/dev/null
+    luks_dump="$("${CRYPTSETUP_BIN}" luksDump "${STATE_IMG}")"
+    if ! grep -q "Version:.*2" <<< "${luks_dump}" \
+        || ! grep -q "aes-xts-plain64" <<< "${luks_dump}" \
+        || ! grep -q "66666666-7777-4888-8999-aaaaaaaaaaaa" <<< "${luks_dump}"; then
+        echo "ERROR: LUKS2 header verification failed after luksFormat" >&2
+        exit 1
+    fi
+    /usr/bin/python3 - "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}" <<'PY'
+import sys
+
+src_path, dst_path, start_sector = sys.argv[1], sys.argv[2], int(sys.argv[3])
+base_off = start_sector * 512
+chunk_size = 1024 * 1024
+zeros = b"\x00" * chunk_size
+off = 0
+with open(src_path, "rb") as src, open(dst_path, "r+b") as dst:
+    while True:
+        buf = src.read(chunk_size)
+        if not buf:
+            break
+        if (buf != zeros) if len(buf) == chunk_size else any(buf):
+            dst.seek(base_off + off)
+            dst.write(buf)
+        off += len(buf)
+PY
+    echo "Formatted verified LUKS2 state header on GPT partition 6 (${STATE_BYTES} B, aes-xts-plain64 512-bit)"
+elif [ "${FORMAT_STATE}" -eq 1 ]; then
     MKFS_EXT4="${MKFS_EXT4_BIN:-$(command -v mkfs.ext4 || echo /usr/sbin/mkfs.ext4)}"
     if [ ! -x "${MKFS_EXT4}" ]; then
         echo "ERROR: mkfs.ext4 not found (${MKFS_EXT4})" >&2

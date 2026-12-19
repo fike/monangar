@@ -9,6 +9,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRY_RUN=0
 ALLOW_REBOOT=0
 RESET_VARS=0
+SMBIOS_SEED=""
+ENABLE_WATCHDOG=0
 DISK_IMG="${REPO_ROOT}/out/ibitus-disk.img"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}"
 OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
@@ -19,7 +21,7 @@ HOST_PORT="${IBITUS_QEMU_HOST_PORT:-17443}"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--disk PATH] [--host-port PORT] [--tpm-state DIR] [--ovmf-code PATH] [--ovmf-vars-template PATH] [--allow-reboot] [--reset-vars]
+Usage: $(basename "$0") [--dry-run] [--disk PATH] [--host-port PORT] [--tpm-state DIR] [--ovmf-code PATH] [--ovmf-vars-template PATH] [--smbios-seed PATH] [--watchdog] [--allow-reboot] [--reset-vars]
 
 Boots an IbitusOS GPT A/B disk image in QEMU/KVM + OVMF Secure Boot + swtpm TPM 2.0.
 EOF
@@ -72,6 +74,15 @@ while [ "$#" -gt 0 ]; do
             RESET_VARS=1
             shift
             ;;
+        --smbios-seed)
+            require_arg "$@"
+            SMBIOS_SEED="$2"
+            shift 2
+            ;;
+        --watchdog)
+            ENABLE_WATCHDOG=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -118,6 +129,27 @@ qemu_cmd=(
 )
 if [ "${ALLOW_REBOOT}" -eq 0 ]; then
     qemu_cmd+=(-no-reboot)
+fi
+if [ -n "${SMBIOS_SEED}" ]; then
+    if [[ "${SMBIOS_SEED}" == *","* || "${SMBIOS_SEED}" == *$'\n'* || "${SMBIOS_SEED}" == *$'\r'* ]]; then
+        echo "ERROR: refusing --smbios-seed containing comma or control newline: '${SMBIOS_SEED}'" >&2
+        exit 2
+    fi
+    if [ "${DRY_RUN}" -eq 0 ]; then
+        if [ -L "${SMBIOS_SEED}" ] || [ ! -f "${SMBIOS_SEED}" ]; then
+            echo "ERROR: --smbios-seed must be a regular non-symlink file: '${SMBIOS_SEED}'" >&2
+            exit 1
+        fi
+        smbios_size="$(stat -c '%s' "${SMBIOS_SEED}")"
+        if [ "${smbios_size}" -eq 0 ] || [ "${smbios_size}" -gt 65536 ]; then
+            echo "ERROR: --smbios-seed size (${smbios_size} B) must be within 1..=65536 bytes" >&2
+            exit 1
+        fi
+    fi
+    qemu_cmd+=(-smbios "type=11,path=${SMBIOS_SEED}")
+fi
+if [ "${ENABLE_WATCHDOG}" -eq 1 ]; then
+    qemu_cmd+=(-device i6300esb -watchdog-action reset)
 fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then

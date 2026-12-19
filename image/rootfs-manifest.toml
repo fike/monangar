@@ -29,6 +29,8 @@ daemons = [
   "/usr/libexec/ibitus/maiand",
   "/usr/libexec/ibitus/pisasud",
   "/usr/libexec/ibitus/asoium",
+  "/usr/libexec/ibitus/ntp-daemon",
+  "/usr/libexec/ibitus/ntp-ctl",
 ]
 
 [policy]
