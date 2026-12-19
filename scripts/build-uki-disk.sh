@@ -466,10 +466,23 @@ cmdline_text = None
 lines = inspected.splitlines()
 for idx, line in enumerate(lines):
     if line.strip() == ".cmdline:":
-        for sub in lines[idx + 1 :]:
+        for sub_idx in range(idx + 1, len(lines)):
+            sub = lines[sub_idx]
             s = sub.strip()
             if s.startswith("text:"):
-                cmdline_text = s[len("text:"):].strip()
+                inline = s[len("text:"):].strip()
+                if inline:
+                    cmdline_text = inline
+                else:
+                    text_indent = len(sub) - len(sub.lstrip())
+                    parts = []
+                    for cont in lines[sub_idx + 1 :]:
+                        if not cont.strip():
+                            continue
+                        if len(cont) - len(cont.lstrip()) <= text_indent:
+                            break
+                        parts.append(cont.strip())
+                    cmdline_text = " ".join(parts)
                 break
             if s.startswith(".") and s.endswith(":"):
                 break
@@ -566,8 +579,10 @@ for key, label in [
     ("STATE", "state"),
 ]:
     p = parts[label]
-    print(f"{key}_START={int(p[\"start\"])}")
-    print(f"{key}_SECTORS={int(p[\"size\"])}")
+    start = int(p["start"])
+    size = int(p["size"])
+    print(f"{key}_START={start}")
+    print(f"{key}_SECTORS={size}")
 '
 )"
 
