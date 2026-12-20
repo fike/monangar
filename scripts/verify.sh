@@ -140,6 +140,7 @@ fi
 if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
   ./scripts/build-erofs-verity.sh --dry-run
+  ./scripts/build-sysext.sh --dry-run
   ./scripts/build-kernel.sh --dry-run
   ./scripts/build-ntpd-rs.sh --dry-run
   ./scripts/build-uki-disk.sh --dry-run
@@ -147,6 +148,7 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
+  ./scripts/run-sysext-e2e.sh --dry-run
 fi
 
 if [[ "$REPO_ID" == "ibitus-os" ]]; then
