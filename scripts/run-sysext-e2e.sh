@@ -260,6 +260,18 @@ PY
 chmod 0644 "${neg_fake_cms}/usr/lib/modules/6.12.121/extra/fake.ko"
 expect_build_failure "fake 0x30 CMS TLV in .ko" "${neg_fake_cms}" "${WORK_DIR}/out-neg-fake-cms"
 
+# 1k. Disguised ELF ET_REL kernel module without .ko suffix under usr/lib/modules/
+neg_et_rel="${WORK_DIR}/neg-et-rel"
+make_base_sysext_src "${neg_et_rel}"
+mkdir -p "${neg_et_rel}/usr/lib/modules/6.12.121/extra"
+python3 - "${neg_et_rel}/usr/lib/modules/6.12.121/extra/disguised.bin" <<'PY'
+import struct, sys
+hdr = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<H", 1) + b"\x00" * 46
+open(sys.argv[1], "wb").write(hdr)
+PY
+chmod 0644 "${neg_et_rel}/usr/lib/modules/6.12.121/extra/disguised.bin"
+expect_build_failure "disguised ELF ET_REL kernel module" "${neg_et_rel}" "${WORK_DIR}/out-neg-et-rel"
+
 echo "==> Step 2/5: Deterministic reproducibility and pisasud contract check"
 OUT_A="${WORK_DIR}/out-repro-a"
 OUT_B="${WORK_DIR}/out-repro-b"
@@ -430,6 +442,9 @@ echo "  PASS [signed .ko + .ko.zst]: verified with DER --kernel-cert"
     --signing-key "${SYSEXT_KEY}" \
     --kernel-cert "${KMOD_CERT_TEXT}"
 echo "  PASS [signed .ko + .ko.zst]: verified with openssl x509 -text PEM --kernel-cert"
+
+# Negative: valid signed .ko rejected when --kernel-cert is omitted
+expect_build_failure "signed .ko without --kernel-cert" "${KMOD_SRC}" "${WORK_DIR}/out-kmods-no-cert"
 
 # Negative: wrong --kernel-cert rejected
 expect_build_failure "untrusted --kernel-cert" "${KMOD_SRC}" "${WORK_DIR}/out-kmods-wrong-cert" --kernel-cert "${OTHER_KMOD_CERT}"
