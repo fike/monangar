@@ -3,6 +3,8 @@
 # Deterministic signed immutable EROFS + dm-verity sysext builder (fike/monangar#7).
 set -euo pipefail
 umask 0022
+export TZ=UTC
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -134,6 +136,11 @@ then
     exit 2
 fi
 
+if ! [[ "${COMPRESSION}" =~ ^(zstd|lz4|lz4hc)$ ]]; then
+    echo "ERROR: unsupported IBITUS_SYSEXT_COMPRESSION '${COMPRESSION}' (allowed: zstd, lz4, lz4hc)" >&2
+    exit 2
+fi
+
 if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --source-date-epoch must be an integer, got '${SOURCE_DATE_EPOCH}'" >&2
     exit 2
@@ -242,8 +249,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Fail-closed pre-pack audit on SRC_DIR using Python 3.14 stdlib + openssl cms (zero python3-cryptography).
-python3 - "${SRC_DIR}" "${MANIFEST_TOML}" "${KERNEL_CERT}" "${WORK_DIR}" <<'PY'
+# Snapshot SRC_DIR into WORK_DIR before auditing so audit and mkfs.erofs operate on identical immutable inputs.
+STAGED_ROOT="${WORK_DIR}/staged-root"
+cp -a --no-dereference "${SRC_DIR}" "${STAGED_ROOT}"
+
+# Fail-closed pre-pack audit on STAGED_ROOT using Python 3.14 stdlib + openssl cms (zero python3-cryptography).
+python3 - "${STAGED_ROOT}" "${MANIFEST_TOML}" "${KERNEL_CERT}" "${WORK_DIR}" <<'PY'
 import gzip
 import lzma
 import os
@@ -264,6 +275,8 @@ manifest_path = sys.argv[2]
 kernel_cert = sys.argv[3]
 work_dir = sys.argv[4]
 
+MAX_KMOD_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
 with open(manifest_path, "rb") as fh:
     manifest = tomllib.load(fh)
 forbidden = [p.lstrip("/") for p in manifest.get("policy", {}).get("forbidden_paths", [])]
@@ -272,10 +285,16 @@ if not forbidden:
 
 banned_basenames = {
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
-    "busybox", "toybox", "env", "sshd", "ssh", "sudo", "su", "doas",
-    "python", "python3", "perl", "ruby", "nc", "ncat", "socat",
+    "busybox", "toybox", "env", "sshd", "ssh", "dropbear", "sudo", "su", "doas",
+    "pkexec", "nsenter", "chroot", "python", "python3", "perl", "ruby", "node",
+    "lua", "awk", "gawk", "mawk", "gcc", "cc", "clang", "curl", "wget", "nc",
+    "ncat", "socat",
 }
-private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+banned_versioned_re = re.compile(
+    r"^(python|perl|ruby|node|lua|gawk|awk|gcc|clang|php|tclsh|wish)[0-9][0-9._-]*$"
+)
+private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
+private_key_exts = (".key", ".p12", ".pfx", ".agekey")
 kmod_magic = b"~Module signature appended~\n"
 known_kmod_exts = (".ko", ".ko.zst", ".ko.xz", ".ko.gz")
 unsupported_kmod_re = re.compile(r"\.ko\.[A-Za-z0-9_+-]+$")
@@ -388,19 +407,55 @@ def validate_der_cms_signed_data(cms_der: bytes, rel: str) -> None:
         raise SystemExit(f"ERROR: kernel module '{rel}' detached CMS SignedData envelope malformed or has trailing data")
 
 
+def read_bounded_stream(fh, rel: str, limit: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise SystemExit(
+                f"ERROR: decompressed kernel module '{rel}' exceeds {limit} byte limit"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def is_elf_relocatable(path: str) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(20)
+    except OSError:
+        return False
+    if len(hdr) < 18 or hdr[:4] != b"\x7fELF":
+        return False
+    ei_data = hdr[5]
+    if ei_data == 1:
+        e_type = int.from_bytes(hdr[16:18], "little")
+    elif ei_data == 2:
+        e_type = int.from_bytes(hdr[16:18], "big")
+    else:
+        return False
+    return e_type == 1
+
+
 def verify_kernel_module(path: str, rel: str, idx: int) -> None:
-    with open(path, "rb") as fh:
-        raw = fh.read()
     lower_rel = rel.lower()
     try:
         if lower_rel.endswith(".ko.zst"):
-            data = zstd.decompress(raw)
+            with zstd.open(path, "rb") as zfh:
+                data = read_bounded_stream(zfh, rel, MAX_KMOD_DECOMPRESSED_BYTES)
         elif lower_rel.endswith(".ko.xz"):
-            data = lzma.decompress(raw)
+            with lzma.open(path, "rb") as xfh:
+                data = read_bounded_stream(xfh, rel, MAX_KMOD_DECOMPRESSED_BYTES)
         elif lower_rel.endswith(".ko.gz"):
-            data = gzip.decompress(raw)
+            with gzip.open(path, "rb") as gfh:
+                data = read_bounded_stream(gfh, rel, MAX_KMOD_DECOMPRESSED_BYTES)
         elif lower_rel.endswith(".ko"):
-            data = raw
+            with open(path, "rb") as fh:
+                data = read_bounded_stream(fh, rel, MAX_KMOD_DECOMPRESSED_BYTES)
         else:
             raise SystemExit(f"ERROR: unsupported kernel module compression for '{rel}'")
     except SystemExit:
@@ -424,36 +479,40 @@ def verify_kernel_module(path: str, rel: str, idx: int) -> None:
     cms_der = data[payload_len : payload_len + sig_len]
     validate_der_cms_signed_data(cms_der, rel)
 
-    if kernel_cert_pem:
-        sig_path = os.path.join(work_dir, f"kmod-{idx}.p7s")
-        mod_path = os.path.join(work_dir, f"kmod-{idx}.payload")
-        with open(sig_path, "wb") as sf:
-            sf.write(cms_der)
-        with open(mod_path, "wb") as mf:
-            mf.write(module_payload)
-        res = subprocess.run(
-            [
-                "openssl", "cms", "-verify",
-                "-inform", "DER",
-                "-in", sig_path,
-                "-content", mod_path,
-                "-binary",
-                "-CAfile", kernel_cert_pem,
-                "-certfile", kernel_cert_pem,
-                "-purpose", "any",
-                "-partial_chain",
-                "-out", os.devnull,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+    if not kernel_cert_pem:
+        raise SystemExit(
+            f"ERROR: --kernel-cert is required to verify signed kernel module '{rel}'"
         )
-        os.unlink(sig_path)
-        os.unlink(mod_path)
-        if res.returncode != 0:
-            raise SystemExit(
-                f"ERROR: kernel module '{rel}' CMS signature verification failed against --kernel-cert: {res.stderr.strip()}"
-            )
+
+    sig_path = os.path.join(work_dir, f"kmod-{idx}.p7s")
+    mod_path = os.path.join(work_dir, f"kmod-{idx}.payload")
+    with open(sig_path, "wb") as sf:
+        sf.write(cms_der)
+    with open(mod_path, "wb") as mf:
+        mf.write(module_payload)
+    res = subprocess.run(
+        [
+            "openssl", "cms", "-verify",
+            "-inform", "DER",
+            "-in", sig_path,
+            "-content", mod_path,
+            "-binary",
+            "-CAfile", kernel_cert_pem,
+            "-certfile", kernel_cert_pem,
+            "-purpose", "any",
+            "-partial_chain",
+            "-out", os.devnull,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    os.unlink(sig_path)
+    os.unlink(mod_path)
+    if res.returncode != 0:
+        raise SystemExit(
+            f"ERROR: kernel module '{rel}' CMS signature verification failed against --kernel-cert: {res.stderr.strip()}"
+        )
 
 
 kmod_counter = 0
@@ -465,9 +524,10 @@ def audit_entry(path: str) -> None:
     base = os.path.basename(path)
     rel = "." if path == src_dir else os.path.relpath(path, src_dir).replace("\\", "/")
 
-    if path != src_dir and base.lower() in banned_basenames:
+    base_lower = base.lower()
+    if path != src_dir and (base_lower in banned_basenames or banned_versioned_re.match(base_lower)):
         raise SystemExit(f"ERROR: banned shell/interpreter basename '{base}' detected in staged sysext: {path}")
-    if path != src_dir and base.lower().endswith(".key"):
+    if path != src_dir and base_lower.endswith(private_key_exts):
         raise SystemExit(f"ERROR: forbidden private key file '{base}' detected in immutable sysext: {path}")
     if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
         raise SystemExit(f"ERROR: SUID/SGID bit detected in staged sysext {src_dir}: {path}")
@@ -479,10 +539,14 @@ def audit_entry(path: str) -> None:
     if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
         raise SystemExit(f"ERROR: unsupported special file type detected in staged sysext: {path}")
 
-    if hasattr(os, "listxattr"):
-        xattrs = os.listxattr(path, follow_symlinks=False)
-        if "security.capability" in xattrs:
-            raise SystemExit(f"ERROR: forbidden 'security.capability' xattr detected in staged sysext: {path}")
+    if not hasattr(os, "listxattr"):
+        raise SystemExit("ERROR: os.listxattr is required for fail-closed xattr auditing")
+    xattrs = os.listxattr(path, follow_symlinks=False)
+    if "security.capability" in xattrs:
+        raise SystemExit(f"ERROR: forbidden 'security.capability' xattr detected in staged sysext: {path}")
+    for xa in xattrs:
+        if xa.startswith(("user.", "security.")):
+            os.removexattr(path, xa, follow_symlinks=False)
 
     if stat.S_ISLNK(st.st_mode):
         resolved = resolve_in_root(path)
@@ -501,6 +565,10 @@ def audit_entry(path: str) -> None:
         if lower_rel.endswith(known_kmod_exts) or unsupported_kmod_re.search(lower_rel):
             kmod_counter += 1
             verify_kernel_module(path, rel, kmod_counter)
+        elif lower_rel.startswith(("usr/lib/modules/", "lib/modules/")) and is_elf_relocatable(path):
+            raise SystemExit(
+                f"ERROR: disguised ELF ET_REL kernel module detected without .ko suffix: '{rel}'"
+            )
 
 
 audit_entry(src_dir)
@@ -551,8 +619,10 @@ MANIFEST_JSON="${OUT_DIR}/${NAME}.manifest.json"
 
 STAGE_EROFS="${WORK_DIR}/${NAME}.erofs"
 STAGE_VERITY="${WORK_DIR}/${NAME}.verity"
+STAGE_HASH_FILE="${WORK_DIR}/${NAME}.roothash"
+STAGE_VERITY_ENV="${WORK_DIR}/${NAME}.verity.env"
 
-mkfs.erofs -z "${COMPRESSION}" --all-root -T "${SOURCE_DATE_EPOCH}" -U "${SYSEXT_UUID}" "${STAGE_EROFS}" "${SRC_DIR}"
+mkfs.erofs -z "${COMPRESSION}" --all-root -T "${SOURCE_DATE_EPOCH}" -U "${SYSEXT_UUID}" "${STAGE_EROFS}" "${STAGED_ROOT}"
 
 verity_out="$(
     veritysetup format \
@@ -567,7 +637,7 @@ printf '%s\n' "${verity_out}"
 
 data_blocks="$(printf '%s\n' "${verity_out}" | awk '/^Data blocks:/ {print $3}')"
 root_hash="$(printf '%s\n' "${verity_out}" | awk '/^Root hash:/ {print tolower($3)}')"
-if [ -z "${data_blocks}" ] || ! [[ "${root_hash}" =~ ^[0-9a-f]{64}$ ]]; then
+if ! [[ "${data_blocks}" =~ ^[0-9]+$ ]] || ! [[ "${root_hash}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "ERROR: failed to parse veritysetup metadata (data_blocks='${data_blocks}', root_hash='${root_hash}')" >&2
     exit 1
 fi
@@ -585,14 +655,28 @@ STAGE_MANIFEST_JSON="${WORK_DIR}/sysext.manifest.json"
 # b"ibitus-sysext-v1\0" || <name> || b"\0" || <verity_root_hash_lower_hex_64> || b"\0" || <raw_32B_sha256_of_erofs>
 IMAGE_SHA256="$(
     python3 - "${STAGE_EROFS}" "${NAME}" "${root_hash}" "${CANON_MSG}" <<'PY'
-import hashlib, sys
+import hashlib, os, sys
+
+MAX_SYSEXT_IMAGE_BYTES = 256 * 1024 * 1024
 
 erofs_path, name, root_hash, canon_out = sys.argv[1:5]
+size = os.path.getsize(erofs_path)
+if size < 1028 or size > MAX_SYSEXT_IMAGE_BYTES:
+    raise SystemExit(f"ERROR: generated EROFS image size {size} outside bounds [1028, {MAX_SYSEXT_IMAGE_BYTES}]")
+h = hashlib.sha256()
+magic = b""
 with open(erofs_path, "rb") as fh:
-    data = fh.read()
-if len(data) < 1028 or data[1024:1028] != b"\xe2\xe1\xf5\xe0":
+    head = fh.read(1028)
+    magic = head[1024:1028]
+    h.update(head)
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+if magic != b"\xe2\xe1\xf5\xe0":
     raise SystemExit("ERROR: generated EROFS image missing valid superblock magic")
-digest = hashlib.sha256(data).digest()
+digest = h.digest()
 msg = b"ibitus-sysext-v1\x00" + name.encode("utf-8") + b"\x00" + root_hash.lower().encode("ascii") + b"\x00" + digest
 with open(canon_out, "wb") as fh:
     fh.write(msg)
@@ -618,6 +702,7 @@ python3 - \
     "${IMAGE_SHA256}" \
     "${root_hash}" \
     "${SOURCE_DATE_EPOCH}" \
+    "${COMPRESSION}" \
     "${STAGE_SIG_JSON}" \
     "${STAGE_MANIFEST_JSON}" <<'PY'
 import base64, json, sys
@@ -636,9 +721,10 @@ import base64, json, sys
     image_sha256,
     root_hash,
     epoch_s,
+    compression,
     sig_out,
     manifest_out,
-) = sys.argv[1:16]
+) = sys.argv[1:17]
 
 with open(raw_sig_path, "rb") as fh:
     raw_sig = fh.read()
@@ -669,11 +755,21 @@ manifest_doc = {
     "key_id": key_id,
     "signature_b64": sig_b64,
     "source_date_epoch": int(epoch_s),
+    "compression": compression,
 }
 with open(manifest_out, "w", encoding="utf-8") as fh:
     json.dump(manifest_doc, fh, indent=2)
     fh.write("\n")
 PY
+
+printf '%s\n' "${root_hash}" > "${STAGE_HASH_FILE}"
+cat > "${STAGE_VERITY_ENV}" <<EOF
+DATA_BLOCKS=${data_blocks}
+NUM_SECTORS=${num_sectors}
+ROOT_HASH=${root_hash}
+SALT=${VERITY_SALT}
+HASH_START_BLOCK=1
+EOF
 
 mkdir -p "${OUT_DIR}"
 install -m 0644 "${STAGE_EROFS}" "${EROFS_IMG}"
@@ -681,14 +777,8 @@ install -m 0644 "${STAGE_VERITY}" "${VERITY_IMG}"
 install -m 0644 "${STAGE_RAW_SIG}" "${RAW_SIG}"
 install -m 0644 "${STAGE_SIG_JSON}" "${SIG_JSON}"
 install -m 0644 "${STAGE_MANIFEST_JSON}" "${MANIFEST_JSON}"
-printf '%s\n' "${root_hash}" > "${HASH_FILE}"
-cat > "${VERITY_ENV}" <<EOF
-DATA_BLOCKS=${data_blocks}
-NUM_SECTORS=${num_sectors}
-ROOT_HASH=${root_hash}
-SALT=${VERITY_SALT}
-HASH_START_BLOCK=1
-EOF
+install -m 0644 "${STAGE_HASH_FILE}" "${HASH_FILE}"
+install -m 0644 "${STAGE_VERITY_ENV}" "${VERITY_ENV}"
 
 echo "Built signed immutable sysext '${NAME}' (${VERSION}):"
 echo "  erofs:    ${EROFS_IMG} (sha256=${IMAGE_SHA256})"
