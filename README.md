@@ -2,9 +2,11 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**Monangar** *(from Old Tupi **monhangara** — **"maker / builder"**)* is the reproducible kernel, Unified Kernel Image (UKI), deterministic EROFS + `dm-verity` image factory, and empirical QEMU/KVM Proof-of-Concept harness for **IbitusOS** under **Apache-2.0**.
+**Monangar** *(from Old Tupi **monhangara** — **"maker / builder"**)* is the reproducible kernel, **UKI** (Unified Kernel Image — signed kernel + command line), deterministic **EROFS** + **`dm-verity`** (read-only compressed filesystem with SHA-256 block-level integrity verification) image factory, and empirical QEMU/KVM harness for **IbitusOS** under **Apache-2.0**.
 
-- **Portal:** [https://fike.github.io/ibitus-os/](https://fike.github.io/ibitus-os/) · **Docs Portal:** [https://fike.github.io/ibitus-os/docs/](https://fike.github.io/ibitus-os/docs/)
+> **What is IbitusOS?** An immutable, zero-root, API-first distributed server operating system with no SSH daemon, host shell, or mutable package manager—all administration happens over post-quantum TLS 1.3 mTLS gRPC APIs.
+
+- **Portal:** [https://fike.github.io/ibitus-os/](https://fike.github.io/ibitus-os/) · **5-Min Intro:** [IbitusOS in 5 Minutes](https://fike.github.io/ibitus-os/docs/tutorials/ibitusos-in-5-minutes.html) · **Docs Portal:** [https://fike.github.io/ibitus-os/docs/](https://fike.github.io/ibitus-os/docs/)
 - **Local Docs:** [`docs/README.md`](./docs/README.md) · **Benchmark Protocol:** [`benchmarks/README.md`](./benchmarks/README.md)
 
 ---
@@ -13,13 +15,15 @@
 
 ![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](./docs/assets/boot-chain-immutable-ab.svg)
 
-## Verified PoC-1 Capabilities
+## Verified `v0.2.0` Capabilities
 
 - **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, `# CONFIG_CGROUP_V1 is not set`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121`.
-- **Rootless Zero-Shell Image Assembly (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Refuses any SUID/SGID files or forbidden binaries (`/bin/sh`, `sshd`, `sudo`, `/etc/passwd`), packs deterministic `zstd` EROFS + `dm-verity`, signs the UKI via `sbsign`/`sbverify`, and populates an 8 GiB A/B GPT disk without `sudo` or loopback devices (with optional `--format-state` persistent `ext4` on `/dev/vda6`).
+- **Signed Static `ntpd-rs` NTS Time Sync (`scripts/build-ntpd-rs.sh`):** Verifies pinned `ntpd-rs` `v1.9.0` SHA-256 checksums (`image/ntpd-rs.sha256`) and cross-compiles static-pie `musl` `ntp-daemon` and `ntp-ctl` with Network Time Security (NTS) enabled for `arond`'s fail-closed clock gate.
+- **Rootless Zero-Shell Image Assembly (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Refuses any SUID/SGID files or forbidden binaries (`/bin/sh`, `sshd`, `sudo`, `/etc/passwd`), packs deterministic `zstd` EROFS + `dm-verity`, signs `systemd-boot` and Slot A/B UKIs via `sbsign`/`sbverify`, and populates an **8 GiB** A/B GPT disk without `sudo` or loopback devices (with optional `--format-state` `ext4` or `--luks-keyfile` TPM2-ready LUKS2 on `/dev/vda6`).
 - **Measured Real-VM PoC-1 Run (`scripts/run-poc1-functional.sh`):** Boots QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 in **`5.723 s`** (`< 10.0 s` gate) with `ipisd` at **`1.28 MiB` RSS** (`< 8.0 MiB` gate), live `dm_verity_enforced = true`, `tpm_ready = true`, crash-safe `tecus` WAL saga commit (`confirm-boot`), and Cedar default-deny verification.
 - **Measured 6-Cotis Dogfood E2E Run (`scripts/run-dogfood-e2e.sh`):** Boots the full 6-System-Cotis stack (`oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`) in **`5.475 s`** (`ipisd` at **`1.39 MiB` RSS**), exercises TPM CRB + ES256 Factotum JWTs, live Netlink/WireGuard, Tier 1 `ibitus-cotis-probe` execution, persistent volumes/slots on `/dev/vda6` (`ext4`), and verified cross-reboot state preservation via `ibctl node reboot`.
-- **Signed Read-Only `sysext` Pipeline (`scripts/build-sysext.sh`, `scripts/run-sysext-e2e.sh`):** Builds reproducible EROFS + detached `dm-verity` v1 extensions with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules, negative pre-pack rejections, and `pisasud` superblock/Merkle root parity checks.
+- **Measured `v0.2.0` Substrate & 3-Fail Rollback E2E (`scripts/run-v020-substrate-e2e.sh`):** Verifies static `musl` `ntpd-rs`, signed Day-0 bootstrap seed + SMBIOS OEM, `i6300esb` hardware watchdog, live **`systemd-boot` 3-fail Slot B → Slot A rollback (`28.662 s`)**, and rootless LUKS2 encrypted state header formatting.
+- **Signed Read-Only `sysext` Pipeline (`scripts/build-sysext.sh`, `scripts/run-sysext-e2e.sh`):** Builds reproducible EROFS + detached `dm-verity` v1 system extensions with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules, negative pre-pack rejections, and `pisasud` superblock/Merkle root parity checks.
 
 ---
 
@@ -28,8 +32,8 @@
 | Path | Responsibility |
 | :--- | :--- |
 | [`kernel/`](./kernel) | Hardened Linux `6.12+` LTS KSPP fragment (`linux-6.12-kspp.config`) and immutable `.cmdline` |
-| [`image/`](./image) | A/B GPT layout (`partitions-ab.sfdisk`), rootfs invariant manifest (`rootfs-manifest.toml`), and verifier |
-| [`scripts/`](./scripts) | `build-kernel.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-sysext-e2e.sh` |
+| [`image/`](./image) | 8 GiB A/B GPT layout (`partitions-ab.sfdisk`), rootfs invariant manifest (`rootfs-manifest.toml`), `ntpd-rs.sha256`, and verifier |
+| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh` |
 | [`toolchain/`](./toolchain) | Non-root container `Dockerfile` (`USER ibitus`) and host dependency detector (`check-host-deps.sh`) |
 | [`benchmarks/`](./benchmarks) | Rigorous benchmark methodology and machine-readable PoC-1 Go/No-Go gates (`poc1-gate.toml`) |
 | [`docs/`](./docs/README.md) | Script & partition documentation index linking cleanly to the main Diátaxis portal |
@@ -44,17 +48,20 @@
 bash -n image/verify-manifest.sh toolchain/check-host-deps.sh scripts/*.sh
 shellcheck image/verify-manifest.sh toolchain/check-host-deps.sh scripts/*.sh
 ./scripts/build-kernel.sh --dry-run
+./scripts/build-ntpd-rs.sh --dry-run
 ./scripts/build-erofs-verity.sh --dry-run
 ./scripts/build-uki-disk.sh --dry-run
 ./scripts/run-qemu-poc1.sh --dry-run
 ./scripts/build-sysext.sh --dry-run
+./scripts/run-v020-substrate-e2e.sh --dry-run
 ./scripts/run-sysext-e2e.sh --dry-run
 ./scripts/test-sync-agents.sh
 uirapia scan .
 
-# Run full real QEMU/KVM + OVMF + swtpm PoC-1, Dogfood & sysext tests (requires sibling ../ibitus-os):
+# Run full real QEMU/KVM + OVMF + swtpm PoC-1, Dogfood, v0.2.0 substrate & sysext tests (requires sibling ../ibitus-os):
 ./scripts/run-poc1-functional.sh
 ./scripts/run-dogfood-e2e.sh
+./scripts/run-v020-substrate-e2e.sh
 ./scripts/run-sysext-e2e.sh
 ```
 
