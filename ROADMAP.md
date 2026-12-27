@@ -2,15 +2,17 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-## Phase 0 — Reproducible Image Pipeline Spec (Current)
+## Phase 0 — Reproducible Image Pipeline Spec (Completed)
 - [x] Linux 6.12+ KSPP Kconfig fragment and immutable UKI `.cmdline`
 - [x] A/B GPT partition schema and zero-shell rootfs manifest validator
 - [x] Deterministic EROFS + `dm-verity` build script and QEMU/OVMF/`swtpm` PoC-1 harness
 
-## Phase 1 — PoC-1 Execution & TUF Signing Integration
-- Build real bootable UKI image bundling `ipisd` + `oquenad` from `ibitus-os`
-- Validate `<10s` QEMU/OVMF/`swtpm` boot, `ipisd` RSS `<8 MiB`, and 3-failure automatic A/B rollback
-- Integrate EROFS vs. SquashFS `fio` + page-cache benchmark comparison
+## Phase 1 — PoC-1 Execution, Dogfood E2E & Signed `sysext` (`v0.2.0`)
+- [x] Build real bootable UKI image bundling `ipisd` + `oquenad` (and full 6-System-Cotis stack) from `ibitus-os`
+- [x] Validate `<10s` QEMU/OVMF/`swtpm` boot (`5.445 s` PoC-1, `5.510 s` Dogfood) and `ipisd` RSS `<8 MiB` (`1.35 MiB` PoC-1, `1.38 MiB` Dogfood)
+- [x] Rootless signed EROFS + detached `dm-verity` `sysext` builder and E2E verification (`build-sysext.sh`, `run-sysext-e2e.sh`)
+- [ ] Validate automated 3-failure UEFI A/B rollback counter loop end-to-end
+- [ ] Integrate EROFS vs. SquashFS `fio` + page-cache benchmark comparison
 
 ## Phase 2–3 — Dual-SPIRE & Multi-Tier PoC-2..5 Harnesses
 - Dual-SPIRE (`spire-server-a`/`b` with `swtpm`) automated Bottom Turtle harness for PoC-2

@@ -17,7 +17,7 @@ Monangar follows an **Issue-First**, **Verification-First** workflow.
 ./scripts/verify.sh --strict
 
 # Pre-release parity gate (adds workflow SHA/injection audit, DCO history, link audit, and SARIF 2.1.0):
-./scripts/release-check.sh --tag v0.1.0
+./scripts/release-check.sh --tag v0.2.0
 
 # Optional host binary availability report:
 ./toolchain/check-host-deps.sh

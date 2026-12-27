@@ -306,10 +306,11 @@ echo "  PASS [reproducibility]: identical SHA-256 across 2 builds for all 6 outp
 
 # Verify exact compatibility with ibitus-os/crates/pisasud/src/sysext.rs
 python3 - "${OUT_A}" "${SYSEXT_PUB}" "${WORK_DIR}" <<'PY'
-import base64, hashlib, json, os, subprocess, sys
+import base64, hashlib, json, os, struct, subprocess, sys
 
 out_dir, pub_pem, work_dir = sys.argv[1:4]
 erofs_path = os.path.join(out_dir, "nic-firmware.erofs")
+verity_path = os.path.join(out_dir, "nic-firmware.verity")
 roothash_path = os.path.join(out_dir, "nic-firmware.roothash")
 sig_json_path = os.path.join(out_dir, "nic-firmware.sig")
 raw_sig_path = os.path.join(out_dir, "nic-firmware.raw.sig")
@@ -319,8 +320,69 @@ with open(erofs_path, "rb") as fh:
     erofs = fh.read()
 assert len(erofs) >= 1028 and erofs[1024:1028] == b"\xe2\xe1\xf5\xe0", "missing EROFS superblock magic"
 
+with open(verity_path, "rb") as fh:
+    verity = fh.read()
 roothash = open(roothash_path, "r", encoding="utf-8").read().strip()
 assert len(roothash) == 64 and roothash == roothash.lower(), roothash
+
+# Strict dm-verity v1 superblock + Merkle root parity matching ibitus-os/crates/pisasud/src/sysext.rs
+assert 512 <= len(verity) <= 64 * 1024 * 1024, f"invalid verity len {len(verity)}"
+assert verity[0:8] == b"verity\x00\x00", "missing dm-verity superblock magic"
+version, hash_type = struct.unpack_from("<II", verity, 8)
+assert version == 1, f"unexpected dm-verity version {version}"
+assert hash_type == 1, f"unexpected dm-verity hash_type {hash_type}"
+algo = verity[32:64].split(b"\x00", 1)[0]
+assert algo == b"sha256", f"unexpected dm-verity algo {algo!r}"
+data_block_size, hash_block_size, data_blocks, salt_size = struct.unpack_from("<IIQH", verity, 64)
+assert data_block_size in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536), data_block_size
+assert hash_block_size in (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536), hash_block_size
+assert data_blocks >= 1 and data_blocks * data_block_size == len(erofs), (data_blocks, data_block_size, len(erofs))
+assert salt_size <= 256, salt_size
+assert all(b == 0 for b in verity[82:88]), "non-zero dm-verity pad1"
+salt = verity[88 : 88 + salt_size]
+assert all(b == 0 for b in verity[88 + salt_size : 344]), "non-zero dm-verity salt pad"
+assert all(b == 0 for b in verity[344:512]), "non-zero dm-verity pad2"
+if hash_block_size > 512:
+    assert len(verity) >= hash_block_size
+    assert all(b == 0 for b in verity[512:hash_block_size]), "non-zero dm-verity superblock block tail"
+
+hashes_per_block = hash_block_size // 32
+if data_blocks == 1:
+    assert len(verity) == hash_block_size, (len(verity), hash_block_size)
+    computed_root = hashlib.sha256(salt + erofs).hexdigest()
+else:
+    level_counts = []
+    cur_count = data_blocks
+    while cur_count > 1:
+        nxt = (cur_count + hashes_per_block - 1) // hashes_per_block
+        level_counts.append(nxt)
+        cur_count = nxt
+    expected_verity_len = (1 + sum(level_counts)) * hash_block_size
+    assert len(verity) == expected_verity_len, (len(verity), expected_verity_len)
+    level_offsets = [0] * len(level_counts)
+    cursor = hash_block_size
+    for lvl_idx in range(len(level_counts) - 1, -1, -1):
+        level_offsets[lvl_idx] = cursor
+        cursor += level_counts[lvl_idx] * hash_block_size
+
+    cur_hashes = [
+        hashlib.sha256(salt + erofs[i * data_block_size : (i + 1) * data_block_size]).digest()
+        for i in range(data_blocks)
+    ]
+    for lvl_idx, lvl_blocks in enumerate(level_counts):
+        lvl_off = level_offsets[lvl_idx]
+        next_hashes = []
+        for blk_idx in range(lvl_blocks):
+            start = lvl_off + blk_idx * hash_block_size
+            stored_blk = verity[start : start + hash_block_size]
+            chunk = cur_hashes[blk_idx * hashes_per_block : (blk_idx + 1) * hashes_per_block]
+            expected_blk = b"".join(chunk).ljust(hash_block_size, b"\x00")
+            assert stored_blk == expected_blk, f"dm-verity level {lvl_idx} block {blk_idx} mismatch"
+            next_hashes.append(hashlib.sha256(salt + stored_blk).digest())
+        cur_hashes = next_hashes
+    assert len(cur_hashes) == 1
+    computed_root = cur_hashes[0].hex()
+assert computed_root == roothash, f"dm-verity root mismatch: {computed_root} != {roothash}"
 
 sig_doc = json.load(open(sig_json_path, "r", encoding="utf-8"))
 assert sig_doc["key_id"] == "e2e-test", sig_doc
@@ -355,7 +417,7 @@ res = subprocess.run(
     capture_output=True,
 )
 assert res.returncode != 0, "tampered EROFS unexpectedly verified!"
-print("  PASS [pisasud contract]: EROFS superblock magic + ibitus-sysext-v1 canonical Ed25519 signature verified (tampered rejected)")
+print("  PASS [pisasud contract]: EROFS magic + dm-verity v1 superblock/Merkle root + ibitus-sysext-v1 Ed25519 signature verified (tampered rejected)")
 PY
 
 echo "==> Step 3/5: Signed .ko and .ko.zst CMS verification (positive + tampered + wrong-cert negative)"
