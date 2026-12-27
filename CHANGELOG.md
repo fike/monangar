@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **KSPP Kernel Extensions & 8 GiB A/B `systemd-boot` Layout (`#22`, `#25`)**: Enabled `pstore`, hardware watchdog, EDAC, DMI sysfs, and LUKS2/TPM crypto Kconfig options, upgraded to an 8 GiB GPT A/B disk with `PARTUUID`-pinned `dm-mod.create` (`restart_on_corruption`), and added deterministically signed `systemd-boot`.
+- **Day-0 Seed, `ntpd-rs`, LUKS2 & Live 3-Fail UEFI Rollback E2E (`#26`)**: Packaged static musl `ntpd-rs 1.9.0`, added Day-0 seed injection, LUKS2 state formatting, and end-to-end 3-failure UEFI A/B fallback validation (`scripts/run-v020-substrate-e2e.sh`).
+- **Signed EROFS + Detached `dm-verity` v1 `sysext` Pipeline (`#31`, `#33`, `#36`)**: Added `scripts/build-sysext.sh` and `scripts/run-sysext-e2e.sh` with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules, and strict `dm-verity` v1 superblock + salted SHA-256 Merkle root parity assertions matching `ibitus-os/crates/pisasud/src/sysext.rs`.
+- **Sumex CI Cutover & Offline Release Packaging (`#28`, `#29`, `#30`)**: Promoted `.sumex/pipeline.ts` to primary CI (retiring redundant GitHub Actions `ci.yml`), added offline release packaging/SARIF/Scorecard scripts, and updated `release.yml` default tag to `v0.2.0`.
+
+### Fixed
+
+- **Hardening, Reproducibility & Rootless Key Custody (`#22`, `#23`, `#33`)**: Removed private keys from immutable EROFS, confined all 6 System Cotes non-root, added cmdline allowlist + `ukify inspect` validation, hardened signers/QEMU, pinned `toolchain/Dockerfile`, ordered Cosign signing before asset upload, enforced `--kernel-cert`, bounded decompression, and eliminated audit-to-pack TOCTOU in `build-sysext.sh`.
+- **Verified `v0.2.0` Live Telemetry**: PoC-1 (`5.723 s` boot, `1.28 MiB` `ipisd` RSS), 6-Cotis Dogfood E2E (`5.475 s` boot, `1.39 MiB` `ipisd` RSS), `v0.2.0` substrate 3-fail rollback (`28.662 s`), and `sysext` E2E — `0` Uirapia findings.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added
