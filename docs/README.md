@@ -2,9 +2,9 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-**Monangar** owns the immutable Linux `6.12+` KSPP kernel build, deterministic EROFS + `dm-verity` rootfs packing, rootless signed UKI + GPT A/B disk assembly, and QEMU/KVM + OVMF + `swtpm` functional test scripts for IbitusOS.
+**Monangar** owns the immutable Linux `6.12+` KSPP kernel build, static `musl` `ntpd-rs` NTS time daemon, deterministic EROFS + `dm-verity` rootfs and `sysext` packing, rootless signed `systemd-boot` + UKI + 8 GiB GPT A/B disk assembly, and QEMU/KVM + OVMF + `swtpm` functional test scripts for **IbitusOS** (an immutable, zero-root, API-first distributed server OS without SSH or host shells).
 
-See the unified guides and acceptance matrices on the [IbitusOS Documentation Portal](https://fike.github.io/ibitus-os/docs/tutorials/quickstart-poc1.html) (or in the sibling checkout at [`quickstart-poc1.md`](../../ibitus-os/docs/tutorials/quickstart-poc1.md), [`reproducible-uki-erofs-images.md`](../../ibitus-os/docs/how-to/reproducible-uki-erofs-images.md), and [`poc-gates-and-status.md`](../../ibitus-os/docs/reference/poc-gates-and-status.md)).
+New to the project? Start with [IbitusOS in 5 Minutes](https://fike.github.io/ibitus-os/docs/tutorials/ibitusos-in-5-minutes.html), or jump to the source guides in [`ibitus-os/docs/`](https://github.com/fike/ibitus-os/blob/main/docs/README.md): [`quickstart-poc1.md`](https://github.com/fike/ibitus-os/blob/main/docs/tutorials/quickstart-poc1.md), [`reproducible-uki-erofs-images.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/reproducible-uki-erofs-images.md), and [`poc-gates-and-status.md`](https://github.com/fike/ibitus-os/blob/main/docs/reference/poc-gates-and-status.md).
 
 ![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](./assets/boot-chain-immutable-ab.svg)
 
