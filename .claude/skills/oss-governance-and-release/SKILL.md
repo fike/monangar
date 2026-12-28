@@ -18,7 +18,7 @@ license: Apache-2.0
      ```
 
 2. **Public Repository Launch & GitHub Hardening (`quatiara` -> `ibitus-os` -> `monangar` -> `boasaba`):**
-   - Dry-run and launch via sibling `../ibitus-os/scripts/bootstrap-github-repos.sh --dry-run` (then `--execute`), ensuring `main` enforces `Verify Kernel Config, Manifests & Scripts` and `Verify DCO Signed-off-by`, Private Vulnerability Reporting, Dependabot alerts/updates, and Secret Scanning + Push Protection.
+   - Dry-run and launch via sibling `../ibitus-os/scripts/bootstrap-github-repos.sh --dry-run` (then `--execute`), ensuring `main` enforces `./scripts/verify.sh --strict` (Sumex primary check) and `Verify DCO Signed-off-by`, Private Vulnerability Reporting, Dependabot alerts/updates, and Secret Scanning + Push Protection.
 
 3. **Cut a Verifiable Release (`vX.Y.Z`):**
    - Update `CHANGELOG.md`, keep `SOURCE_DATE_EPOCH` deterministic in packaged build specs, run `./scripts/release-check.sh --tag vX.Y.Z` (requires `uirapia >= 0.3.0`; validates SARIF 2.1.0 via `uirapia scan . --git-history=auto --format sarif`, `uirapia advisories status`, CycloneDX 1.6 SBOM, and OpenVEX v0.2.0), push tag `vX.Y.Z`, and verify `.github/workflows/release.yml` emits the factory tarball, `monangar-vX.Y.Z.cdx.json` SBOM, `SHA256SUMS.txt`, SLSA Build Provenance, and `SHA256SUMS.txt.sigstore.json`.

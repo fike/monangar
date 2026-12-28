@@ -11,7 +11,4 @@ Closes #
 ## Verification Checklist
 
 - [ ] Commits are signed off with Developer Certificate of Origin (`git commit -s`)
-- [ ] `bash -n` and `shellcheck` pass on all shell scripts
-- [ ] `./image/verify-manifest.sh` passes with zero missing KSPP or forbidden desktop flags
-- [ ] `./scripts/build-erofs-verity.sh --dry-run` and `./scripts/run-qemu-poc1.sh --dry-run` pass
-- [ ] `uirapia scan .` reports zero findings
+- [ ] `./scripts/verify.sh --strict` passes (SPDX, `bash -n`, `shellcheck`, harness parity, `verify-manifest.sh`, all script `--dry-run` checks, and `uirapia scan .`)
