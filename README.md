@@ -15,6 +15,25 @@
 
 ![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](./docs/assets/boot-chain-immutable-ab.svg)
 
+## Choose Your Path
+
+| Path | Best For | Requires |
+| :--- | :--- | :--- |
+| **Offline dry-runs (`./scripts/verify.sh --strict`)** | PR review, CI, machines without KVM | Bash, `shellcheck`, `uirapia` (optional) |
+| **Containerized builder (`toolchain/Dockerfile`)** | Reproducible kernel/EROFS builds without host clutter | Podman or Docker (`USER ibitus`, non-root) |
+| **Live KVM VM (`run-poc1-functional.sh`, etc.)** | Full boot, `dm-verity`, TPM2, rollback & `sysext` tests | `/dev/kvm`, OVMF, `swtpm`, sibling `../ibitus-os`, Python 3.14 (for `sysext`) |
+
+### Pipeline Dependency Order
+
+`build-kernel.sh` (`--profile monolithic|signed-modules`) + `build-ntpd-rs.sh` → `build-erofs-verity.sh` → `build-uki-disk.sh` (`--day0-seed`, `--slot-b-tries`, `--luks-keyfile`) → `run-qemu-poc1.sh` (`--smbios-seed`, `--watchdog`, `--allow-reboot`). Extensions run separately via `build-sysext.sh` (**Python 3.14** `compression.zstd`, mandatory `--kernel-cert` for `.ko*`).
+
+### Online vs. Offline Script Boundary
+
+| Mode | Scripts | Network Behavior |
+| :--- | :--- | :--- |
+| **Online (downloads inputs)** | `build-kernel.sh`, `build-ntpd-rs.sh`, `package-release.sh` *(without `--offline`)* | Downloads PGP/SHA-256-pinned tarballs from `kernel.org` / upstream crates |
+| **Fully Offline** | `image/verify-manifest.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-sysext-e2e.sh` | Zero outbound network access required |
+
 ## Verified `v0.2.0` Capabilities
 
 - **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols such as `CONFIG_MEMCG_V1`/`CONFIG_CPUSETS_V1`/`CONFIG_CGROUP_CPUACCT` unset + `cgroup_no_v1=all`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121`.
