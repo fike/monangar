@@ -13,6 +13,7 @@ FORMAT_STATE=0
 STATE_SEED_DIR=""
 LUKS_KEYFILE=""
 DAY0_SEED=""
+PCR_POLICY=""
 SLOT_B_TRIES=0
 DISK_UUID_SEED="${IBITUS_DISK_UUID_SEED:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
@@ -31,7 +32,7 @@ SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-b
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] [--luks-keyfile PATH] \\
-           [--day0-seed PATH] [--slot-b-tries N] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
+           [--day0-seed PATH] [--pcr-policy PATH] [--slot-b-tries N] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
            --verity PATH --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
@@ -73,6 +74,11 @@ while [ "$#" -gt 0 ]; do
         --day0-seed)
             require_arg "$@"
             DAY0_SEED="$2"
+            shift 2
+            ;;
+        --pcr-policy)
+            require_arg "$@"
+            PCR_POLICY="$2"
             shift 2
             ;;
         --slot-b-tries)
@@ -191,6 +197,9 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would deterministically sign systemd-boot + Slot A/B UKIs (SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}) and verify with sbverify"
     echo "[dry-run] Would inspect .cmdline sections via ukify inspect with strict normalized token validation"
     echo "[dry-run] Would create deterministic ${DISK_SIZE_GIB} GiB GPT image via sfdisk < image/partitions-ab.sfdisk and populate ESP/root-{a,b}/verity-{a,b}/ext4 rootlessly"
+    if [ -n "${PCR_POLICY}" ]; then
+        echo "[dry-run] Would embed signed PCR policy bundle ${PCR_POLICY} at ::/EFI/ibitus/pcr-policy.json"
+    fi
     exit 0
 fi
 
@@ -782,6 +791,19 @@ if [ -n "${DAY0_SEED}" ]; then
     fi
     mkdir -p "${ESP_STAGE}/EFI/ibitus"
     install -m 0444 "${DAY0_SEED}" "${ESP_STAGE}/EFI/ibitus/day0-seed.json"
+fi
+if [ -n "${PCR_POLICY}" ]; then
+    if [ -L "${PCR_POLICY}" ] || [ ! -f "${PCR_POLICY}" ]; then
+        echo "ERROR: --pcr-policy must be a regular non-symlink file: '${PCR_POLICY}'" >&2
+        exit 1
+    fi
+    pol_size="$(stat -c '%s' "${PCR_POLICY}")"
+    if [ "${pol_size}" -eq 0 ] || [ "${pol_size}" -gt 65536 ]; then
+        echo "ERROR: --pcr-policy size (${pol_size} B) must be within 1..=65536 bytes" >&2
+        exit 1
+    fi
+    mkdir -p "${ESP_STAGE}/EFI/ibitus"
+    install -m 0644 "${PCR_POLICY}" "${ESP_STAGE}/EFI/ibitus/pcr-policy.json"
 fi
 find "${ESP_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
