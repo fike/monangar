@@ -154,6 +154,7 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   IBITUS_OS_DIR=/nonexistent ./scripts/run-luks2-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
   ./scripts/run-sysext-e2e.sh --dry-run
+  ./scripts/run-kernel-caps-e2e.sh --dry-run
 fi
 
 if [[ "$REPO_ID" == "ibitus-os" ]]; then
