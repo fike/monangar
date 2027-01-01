@@ -139,6 +139,7 @@ fi
 
 if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
+  ./scripts/test-rootfs-audit.sh
   ./scripts/build-erofs-verity.sh --dry-run
   ./scripts/build-sysext.sh --dry-run
   ./scripts/build-kernel.sh --dry-run

@@ -265,11 +265,6 @@ import subprocess
 import sys
 import tomllib
 
-try:
-    from compression import zstd
-except ImportError as exc:
-    raise SystemExit(f"ERROR: Python 3.14 compression.zstd module required: {exc}")
-
 src_dir = os.path.realpath(sys.argv[1])
 manifest_path = sys.argv[2]
 kernel_cert = sys.argv[3]
@@ -445,6 +440,12 @@ def verify_kernel_module(path: str, rel: str, idx: int) -> None:
     lower_rel = rel.lower()
     try:
         if lower_rel.endswith(".ko.zst"):
+            try:
+                from compression import zstd
+            except ImportError as exc:
+                raise SystemExit(
+                    f"ERROR: Python 3.14 compression.zstd module required to inspect '{rel}': {exc}"
+                )
             with zstd.open(path, "rb") as zfh:
                 data = read_bounded_stream(zfh, rel, MAX_KMOD_DECOMPRESSED_BYTES)
         elif lower_rel.endswith(".ko.xz"):

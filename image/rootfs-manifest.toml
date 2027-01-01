@@ -28,7 +28,7 @@ daemons = [
   "/usr/libexec/ibitus/pisand",
   "/usr/libexec/ibitus/maiand",
   "/usr/libexec/ibitus/pisasud",
-  "/usr/libexec/ibitus/asoium",
+  # /usr/libexec/ibitus/asoium is deferred to v0.4.0 (fike/ibitus-os#24).
   "/usr/libexec/ibitus/ntp-daemon",
   "/usr/libexec/ibitus/ntp-ctl",
 ]

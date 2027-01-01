@@ -158,6 +158,7 @@ mkdir -p "${PKI_DIR}" "${ROOTFS_DIR}/usr/libexec/ibitus" "${ROOTFS_DIR}/usr/lib/
     "${ROOTFS_DIR}/var/lib/ibitus" "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/run" "${ROOTFS_DIR}/tmp" \
     "${STATE_SEED_DIR}/oquenad" "${OUT_DIR}/luks-check"
+chmod 700 "${PKI_DIR}"
 
 openssl ecparam -name prime256v1 -genkey -noout -out "${PKI_DIR}/ca.key"
 openssl req -x509 -new -key "${PKI_DIR}/ca.key" -sha256 -days 2 \
@@ -210,9 +211,38 @@ install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/serv
 chmod 0700 "${STATE_SEED_DIR}/oquenad"
 install -m 0600 "${PKI_DIR}/server.key" "${STATE_SEED_DIR}/oquenad/server.key"
 
+cat > "${ROOTFS_DIR}/usr/lib/ibitus/ntp.toml" <<'EOF'
+# SPDX-License-Identifier: Apache-2.0
+[observability]
+log-level = "warn"
+observation-path = "/run/ibitus/ntp-daemon/observe"
+observation-permissions = 0o660
+
+[synchronization]
+minimum-agreeing-sources = 1
+
+[[source]]
+mode = "nts"
+address = "127.0.0.1:4460"
+EOF
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/ntp.toml"
+
 cat > "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" <<'EOF'
 # SPDX-License-Identifier: Apache-2.0
 schema_version = 1
+
+[[cotes]]
+name = "ntp-daemon"
+exec_path = "/usr/libexec/ibitus/ntp-daemon"
+args = ["-c", "/usr/lib/ibitus/ntp.toml"]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+uid = 1007
+gid = 1007
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_SYS_TIME"]
+ready_path = "/run/ibitus/ntp-daemon/observe"
 
 [[cotes]]
 name = "oquenad"
@@ -238,15 +268,64 @@ supplementary_gids = [1000, 1010]
 capabilities = []
 EOF
 chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml"
+
+DAY0_SEED="${OUT_DIR}/day0-seed.json"
+DAY0_KEY="${PKI_DIR}/day0-signer.key"
+DAY0_SIGNERS="${ROOTFS_DIR}/usr/lib/ibitus/certs/day0-signers.json"
+openssl genpkey -algorithm ED25519 -out "${DAY0_KEY}"
+chmod 0600 "${DAY0_KEY}"
+python3 - "${DAY0_KEY}" "${DAY0_SIGNERS}" "${DAY0_SEED}" <<'PY'
+import base64, json, subprocess, sys, tempfile, time
+
+key_path, signers_path, seed_path = sys.argv[1:4]
+spki_der = subprocess.check_output(
+    ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"]
+)
+pub_raw = spki_der[-32:]
+if len(pub_raw) != 32:
+    raise SystemExit(f"expected 32-byte raw Ed25519 pubkey, got {len(pub_raw)}")
+pub_b64 = base64.b64encode(pub_raw).decode("ascii")
+
+key_id = "v020-day0-k1"
+with open(signers_path, "w", encoding="utf-8") as fh:
+    json.dump({"signers": {key_id: pub_b64}}, fh)
+
+now_ms = int(time.time() * 1000)
+payload = {
+    "node_id": "ibitus-v020-vm",
+    "trust_domain": "ibitus.internal",
+    "issued_unix_ms": now_ms - 1000,
+    "expires_unix_ms": now_ms + 3_600_000,
+    "network": None,
+    "nts_servers": [],
+    "operator_bindings": [],
+}
+canonical = b"ibitus-day0-seed-v1\0" + json.dumps(payload, separators=(",", ":")).encode("utf-8")
+with tempfile.NamedTemporaryFile(delete=False) as tf:
+    tf.write(canonical)
+    msg_path = tf.name
+sig_raw = subprocess.check_output(
+    ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", msg_path]
+)
+import os
+os.unlink(msg_path)
+if len(sig_raw) != 64:
+    raise SystemExit(f"expected 64-byte Ed25519 signature, got {len(sig_raw)}")
+
+envelope = {
+    "schema_version": 1,
+    "key_id": key_id,
+    "signature_b64": base64.b64encode(sig_raw).decode("ascii"),
+    "payload": payload,
+}
+with open(seed_path, "w", encoding="utf-8") as fh:
+    json.dump(envelope, fh)
+PY
+chmod 0644 "${DAY0_SIGNERS}" "${DAY0_SEED}"
 chmod -R go-w "${ROOTFS_DIR}"
 
 "${MUSL_DIR}/ipisd" --manifest "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" --dry-run
-"${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
-
-DAY0_SEED="${OUT_DIR}/day0-seed.json"
-cat > "${DAY0_SEED}" <<'EOF'
-{"schema_version":1,"node_id":"ibitus-v020-vm","trust_domain":"ibitus.internal","source":"efi_companion"}
-EOF
+"${SCRIPT_DIR}/build-erofs-verity.sh" --allow-minimal-rootfs --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
 
 "${SCRIPT_DIR}/build-uki-disk.sh" \
     --format-state \
@@ -308,6 +387,7 @@ while true; do
         --ca-cert "${PKI_DIR}/ca.pem" \
         --client-cert "${PKI_DIR}/operator.pem" \
         --client-key "${PKI_DIR}/operator.key" \
+        --timeout-secs 1 \
         --output json node info 2>/dev/null)"; then
         t_fallback="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
         break
@@ -320,6 +400,35 @@ while true; do
         exit 1
     fi
 done
+
+cotes_json=""
+for _ in $(seq 1 50); do
+    cotes_json="$("${IBCTL_BIN}" \
+        --endpoint "${ENDPOINT}" \
+        --server-name localhost \
+        --ca-cert "${PKI_DIR}/ca.pem" \
+        --client-cert "${PKI_DIR}/operator.pem" \
+        --client-key "${PKI_DIR}/operator.key" \
+        --output json node system-cotes 2>/dev/null || true)"
+    if python3 - "${cotes_json}" <<'PY' 2>/dev/null
+import json, sys
+rows = json.loads(sys.argv[1])
+by_name = {r["name"]: r for r in rows}
+assert "oquenad" in by_name and by_name["oquenad"]["running"] and by_name["oquenad"]["pid"] > 1
+assert "ntp-daemon" in by_name and by_name["ntp-daemon"]["running"] and by_name["ntp-daemon"]["pid"] > 1
+PY
+    then
+        break
+    fi
+    sleep 0.2
+done
+python3 - "${cotes_json}" <<'PY'
+import json, sys
+rows = json.loads(sys.argv[1])
+by_name = {r["name"]: r for r in rows}
+assert "oquenad" in by_name and by_name["oquenad"]["running"] and by_name["oquenad"]["pid"] > 1, rows
+assert "ntp-daemon" in by_name and by_name["ntp-daemon"]["running"] and by_name["ntp-daemon"]["pid"] > 1, rows
+PY
 
 kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
@@ -368,6 +477,20 @@ if [ "${reboots}" -lt 4 ]; then
     echo "ERROR: expected >= 4 UEFI boot attempts (3 failed Slot B + 1 healthy Slot A), saw ${reboots}" >&2
     exit 1
 fi
+if [ "${verity_errors}" -lt 3 ]; then
+    echo "ERROR: expected >= 3 dm-verity corruption errors on Slot B, saw ${verity_errors}" >&2
+    exit 1
+fi
+if grep -Fq "day-0 seed rejected" "${SERIAL_LOG}"; then
+    echo "ERROR: guest rejected signed Day-0 seed:" >&2
+    grep -F "day-0 seed rejected" "${SERIAL_LOG}" >&2
+    exit 1
+fi
+if ! grep -Fq "ipisd: day-0 seed verified (key_id=v020-day0-k1, trust_domain=ibitus.internal)" "${SERIAL_LOG}"; then
+    echo "ERROR: guest serial log missing signed Day-0 verification confirmation" >&2
+    cat "${SERIAL_LOG}" >&2
+    exit 1
+fi
 
 echo "==> Step 5/5: Verifying rootless LUKS2 state partition formatting (--luks-keyfile)"
 LUKS_KEYFILE="$(mktemp)"
@@ -405,17 +528,19 @@ with tempfile.NamedTemporaryFile(suffix=".luks2") as tf:
 print("PASS [LUKS2 partition 6]: verified Version 2, aes-xts-plain64, UUID 66666666-7777-4888-8999-aaaaaaaaaaaa")
 PY
 
-python3 - "${node_info_json}" "${t_fallback}" "${reboots}" "${verity_errors}" <<'PY'
-import json, sys
+KERNEL_VERSION="${KERNEL_VERSION}" python3 - "${node_info_json}" "${t_fallback}" "${reboots}" "${verity_errors}" <<'PY'
+import json, os, sys
 
 info = json.loads(sys.argv[1])
 t_fb, boots, verrs = float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+expected_kernel = os.environ["KERNEL_VERSION"]
 assert info["secure_boot_enabled"] is True, info
 assert info["tpm_ready"] is True, info
-assert info["kernel_release"] == "6.12.121", info
+assert info["kernel_release"] == expected_kernel, f"expected={expected_kernel}, got={info}"
 print(
     f"PASS [v0.2.0 substrate E2E]: uefi_attempts={boots} (>=4), slot_b_exhausted=ibitus-slot-b+0-3.efi, "
-    f"fallback_to_slot_a_api={t_fb:.3f}s, verity_errors_logged={verrs}, "
+    f"fallback_to_slot_a_api={t_fb:.3f}s, verity_errors_logged={verrs} (>=3), "
+    f"day0_verified=v020-day0-k1, ntp_daemon=running, "
     f"secure_boot={info['secure_boot_enabled']}, tpm_ready={info['tpm_ready']}, kernel={info['kernel_release']}"
 )
 PY

@@ -19,6 +19,7 @@ KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
 
 OUT_DIR="${REPO_ROOT}/out/dogfood"
 CACHE_DIR="${REPO_ROOT}/cache"
+NTPD_OUT_DIR="${REPO_ROOT}/out/ntpd-rs"
 PKI_DIR="${OUT_DIR}/pki"
 ROOTFS_DIR="${OUT_DIR}/rootfs"
 TPM_STATE="${OUT_DIR}/tmp-swtpm"
@@ -80,7 +81,7 @@ if ! [[ "${BOOT_TIMEOUT_SECS}" =~ ^[0-9]+$ ]] || [ "${BOOT_TIMEOUT_SECS}" -lt 1 
 fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would ensure hardened Linux ${KERNEL_VERSION} kernel via scripts/build-kernel.sh"
+    echo "[dry-run] Would ensure hardened Linux ${KERNEL_VERSION} kernel via scripts/build-kernel.sh and static musl ntpd-rs via scripts/build-ntpd-rs.sh"
     echo "[dry-run] Would build static-pie musl daemons (ipisd, oquenad, pisasud, pisand, arond, ocad, ibitus-cotis-probe, maiand) + host ibctl"
     echo "[dry-run] Would stage zero-shell EROFS + dm-verity + signed UKI + formatted ext4 GPT partition 6 (state)"
     echo "[dry-run] Would boot QEMU/KVM + OVMF + swtpm on port ${HOST_PORT}, exercise all 7 gRPC services, reboot host via ibctl node reboot, and prove persistent state survives"
@@ -239,6 +240,26 @@ for bin in "${GUEST_BINS[@]}"; do
     install -m 0755 "${MUSL_DIR}/${bin}" "${ROOTFS_DIR}/usr/libexec/ibitus/${bin}"
 done
 
+"${SCRIPT_DIR}/build-ntpd-rs.sh" --cache-dir "${CACHE_DIR}" --out-dir "${NTPD_OUT_DIR}"
+install -m 0755 "${NTPD_OUT_DIR}/ntp-daemon" "${ROOTFS_DIR}/usr/libexec/ibitus/ntp-daemon"
+install -m 0755 "${NTPD_OUT_DIR}/ntp-ctl" "${ROOTFS_DIR}/usr/libexec/ibitus/ntp-ctl"
+
+cat > "${ROOTFS_DIR}/usr/lib/ibitus/ntp.toml" <<'EOF'
+# SPDX-License-Identifier: Apache-2.0
+[observability]
+log-level = "warn"
+observation-path = "/run/ibitus/ntp-daemon/observe"
+observation-permissions = 0o660
+
+[synchronization]
+minimum-agreeing-sources = 1
+
+[[source]]
+mode = "nts"
+address = "127.0.0.1:4460"
+EOF
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/ntp.toml"
+
 install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
 install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
 # Private keys never enter immutable EROFS; seed exclusively onto ext4 state partition.
@@ -250,10 +271,43 @@ cat > "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" <<'EOF'
 schema_version = 1
 
 [[cotes]]
+name = "pisand"
+exec_path = "/usr/libexec/ibitus/pisand"
+args = [
+    "--uds", "/run/ibitus/pisand/pisand.sock",
+    "--socket-mode", "0660",
+    "--allowed-peer-uid", "1001",
+    "--allowed-peer-cgroup", "/system/oquenad",
+    "--state-dir", "/var/lib/ibitus",
+]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+uid = 1004
+gid = 1004
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_NET_ADMIN"]
+ready_path = "/run/ibitus/pisand/pisand.sock"
+
+[[cotes]]
+name = "ntp-daemon"
+exec_path = "/usr/libexec/ibitus/ntp-daemon"
+args = ["-c", "/usr/lib/ibitus/ntp.toml"]
+memory_max_bytes = 67108864
+pids_max = 64
+restart_on_failure = true
+uid = 1007
+gid = 1007
+supplementary_gids = [1000, 1010]
+capabilities = ["CAP_SYS_TIME"]
+after = ["pisand"]
+ready_path = "/run/ibitus/ntp-daemon/observe"
+
+[[cotes]]
 name = "arond"
 exec_path = "/usr/libexec/ibitus/arond"
-# v0.2.0 Dogfood VM uses QEMU -rtc base=utc until ntpd-rs lands in fike/monangar#6.
-# Real TPM 2.0 PCR sealing is enforced (no --allow-software-key-custody).
+# Offline Dogfood VM keeps --allow-unsynced-rtc (no external NTS server) while
+# exercising the real ntp-daemon + ntp-ctl producer path and TPM 2.0 PCR sealing.
 args = [
     "--uds", "/run/ibitus/arond/arond.sock",
     "--socket-mode", "0660",
@@ -265,6 +319,8 @@ args = [
     "--trust-domain", "ibitus.internal",
     "--node-id", "ibitus-dogfood-vm",
     "--gateway-peer-uid", "1001",
+    "--ntp-ctl", "/usr/libexec/ibitus/ntp-ctl",
+    "--ntp-config", "/usr/lib/ibitus/ntp.toml",
     "--allow-unsynced-rtc",
 ]
 memory_max_bytes = 67108864
@@ -274,6 +330,8 @@ uid = 1002
 gid = 1002
 supplementary_gids = [1000, 1010]
 capabilities = []
+after = ["pisand", "ntp-daemon"]
+ready_path = "/run/ibitus/arond/arond.sock"
 
 [[cotes]]
 name = "pisasud"
@@ -294,24 +352,7 @@ uid = 1003
 gid = 1003
 supplementary_gids = [1000, 1010]
 capabilities = []
-
-[[cotes]]
-name = "pisand"
-exec_path = "/usr/libexec/ibitus/pisand"
-args = [
-    "--uds", "/run/ibitus/pisand/pisand.sock",
-    "--socket-mode", "0660",
-    "--allowed-peer-uid", "1001",
-    "--allowed-peer-cgroup", "/system/oquenad",
-    "--state-dir", "/var/lib/ibitus",
-]
-memory_max_bytes = 67108864
-pids_max = 64
-restart_on_failure = true
-uid = 1004
-gid = 1004
-supplementary_gids = [1000, 1010]
-capabilities = ["CAP_NET_ADMIN"]
+ready_path = "/run/ibitus/pisasud/pisasud.sock"
 
 [[cotes]]
 name = "ocad"
@@ -332,6 +373,7 @@ uid = 1006
 gid = 1006
 supplementary_gids = [1000, 1010]
 capabilities = ["CAP_SYS_ADMIN", "CAP_SETUID", "CAP_SETGID", "CAP_SETPCAP"]
+ready_path = "/run/ibitus/ocad/ocad.sock"
 
 [[cotes]]
 name = "maiand"
@@ -351,6 +393,7 @@ uid = 1005
 gid = 1005
 supplementary_gids = [1000, 1010]
 capabilities = ["CAP_SYSLOG"]
+ready_path = "/run/ibitus/maiand/maiand.sock"
 
 [[cotes]]
 name = "oquenad"
@@ -382,6 +425,7 @@ uid = 1001
 gid = 1001
 supplementary_gids = [1000, 1010]
 capabilities = []
+after = ["arond", "pisand", "pisasud", "ocad", "maiand"]
 EOF
 
 chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml"
@@ -435,7 +479,7 @@ wait_for_api() {
             cat "${SERIAL_LOG}" >&2 || true
             exit 1
         fi
-        if info="$(run_ibctl_op --output json node info 2>/dev/null)"; then
+        if info="$(run_ibctl_op --timeout-secs 1 --output json node info 2>/dev/null)"; then
             echo "${info}"
             return 0
         fi
@@ -459,7 +503,7 @@ wait_for_cotes() {
         if python3 - "$rows" <<'PY' 2>/dev/null
 import json, sys
 rows = json.loads(sys.argv[1])
-assert len(rows) == 6
+assert len(rows) == 7
 assert all(r["running"] and r["pid"] > 1 for r in rows)
 PY
         then
@@ -468,11 +512,11 @@ PY
         fi
         sleep 0.2
     done
-    echo "ERROR: timed out waiting for all 6 System Cotes. Last rows: ${rows}" >&2
+    echo "ERROR: timed out waiting for all 7 System Cotes. Last rows: ${rows}" >&2
     return 1
 }
 
-# Allow brief settle for all 6 System Cotes sockets to bind cleanly.
+# Allow brief settle for all 7 System Cotes sockets to bind cleanly.
 cotes_json="$(wait_for_cotes)"
 
 echo "==> Step 6/7: Exercising all 7 gRPC services, Tier 1 Cotis isolation, negative guards & bundle"
@@ -636,9 +680,11 @@ rss = health["ipisd_rss_bytes"]
 assert 0 < rss < 8 * 1024 * 1024, f"ipisd RSS >= 8 MiB: {rss}"
 
 cotes = json.loads(os.environ["DF_COTES"])
-assert len(cotes) == 6, cotes
+assert len(cotes) == 7, cotes
 assert all(c["running"] and c["pid"] > 1 for c in cotes), cotes
-assert len({c["pid"] for c in cotes}) == 6, cotes
+assert len({c["pid"] for c in cotes}) == 7, cotes
+expected_names = {"arond", "pisasud", "pisand", "ocad", "maiand", "oquenad", "ntp-daemon"}
+assert {c["name"] for c in cotes} == expected_names, cotes
 
 aron_s = json.loads(os.environ["DF_ARON_STATUS"])
 assert aron_s["tpm_resource_manager_ok"] is True, aron_s
@@ -703,9 +749,9 @@ after_jwt = json.loads(os.environ["DF_AFTER_JWT"])["token"]
 assert after_jwt.count(".") == 2, after_jwt
 
 print(
-    f"PASS [Dogfood 6-Cotis E2E]: boot={boot_secs:.3f}s (<10s), "
+    f"PASS [Dogfood 7-Cotis E2E]: boot={boot_secs:.3f}s (<10s), "
     f"ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
-    f"system_cotes=6/6 non-root running, tier1_pid={started['pid']}, "
+    f"system_cotes=7/7 non-root running, tier1_pid={started['pid']}, "
     f"lsm_denials={len(lsm)}, verity_hash_exact=VERIFIED, "
     f"tpm_unseal_post_reboot=VERIFIED, ext4_cross_reboot_persistence=VERIFIED!"
 )
@@ -780,7 +826,7 @@ sleep 0.2
 for marker in \
     "ipisd: efivarfs mounted (ro)" \
     "ipisd: state partition mounted (ext4)" \
-    "ipisd: started 6 System Cotes" \
+    "ipisd: started 7 System Cotes" \
     "ipisd: executing graceful reboot" \
     "oquenad: ready (node_id=ibitus-dogfood-vm, trust_domain=ibitus.internal)"; do
     if ! grep -Fq "${marker}" "${SERIAL_LOG}"; then
@@ -796,4 +842,4 @@ if grep -Fq "Kernel panic" "${SERIAL_LOG}"; then
 fi
 
 echo "PASS [Dogfood negative guardrails]: ${untrusted_err%%$'\n'*} | ${untrusted_oci_err%%$'\n'*} | ${io_uring_oci_err%%$'\n'*} | ${sys_debug_err%%$'\n'*}"
-echo "PASS: Full 6-Cotis Dogfood MVP end-to-end & reboot persistence verification succeeded!"
+echo "PASS: Full 7-Cotis Dogfood MVP end-to-end & reboot persistence verification succeeded!"

@@ -12,14 +12,18 @@ ROOTFS_UUID="${IBITUS_EROFS_UUID:-11111111-2222-4333-8444-555555555555}"
 VERITY_SALT="${IBITUS_VERITY_SALT:-1111111122222222333333334444444455555555666666667777777788888888}"
 COMPRESSION="${IBITUS_EROFS_COMPRESSION:-zstd}"
 DRY_RUN=0
+AUDIT_ONLY=0
+ALLOW_MINIMAL_ROOTFS=0
 ROOTFS_DIR=""
 OUT_DIR="${REPO_ROOT}/out"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--dry-run] [--rootfs-dir DIR] [--out-dir DIR]
+Usage: $(basename "$0") [--dry-run] [--audit-only] [--allow-minimal-rootfs] [--rootfs-dir DIR] [--out-dir DIR]
 
 Builds a deterministic EROFS rootfs image and dm-verity hash tree.
+  --audit-only            Run the strict pre-pack rootfs audit only (no mkfs.erofs/veritysetup).
+  --allow-minimal-rootfs  Permit minimal PoC/substrate rootfs missing sibling system_cotes.daemons.
 EOF
 }
 
@@ -35,6 +39,14 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --audit-only)
+            AUDIT_ONLY=1
+            shift
+            ;;
+        --allow-minimal-rootfs)
+            ALLOW_MINIMAL_ROOTFS=1
             shift
             ;;
         --rootfs-dir)
@@ -93,7 +105,7 @@ VERITY_ENV="${OUT_DIR}/ibitus-rootfs.verity.env"
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
-    echo "[dry-run] Would validate zero SUID/SGID, zero forbidden paths, zero broken symlinks, and zero file capabilities in rootfs"
+    echo "[dry-run] Would validate system_cotes binary parity, zero SUID/SGID, zero forbidden paths, zero broken symlinks, and zero file capabilities in rootfs"
     echo "[dry-run] Would execute: mkfs.erofs -z ${COMPRESSION} --all-root -T ${SOURCE_DATE_EPOCH} -U ${ROOTFS_UUID} ${EROFS_IMG} <rootfs_dir>"
     echo "[dry-run] Would execute: veritysetup format --data-block-size=4096 --hash-block-size=4096 --hash=sha256 --uuid=${ROOTFS_UUID} --salt=${VERITY_SALT} ${EROFS_IMG} ${VERITY_IMG} -> ${HASH_FILE}, ${VERITY_ENV}"
     echo "[dry-run] Would verify integrity with: veritysetup verify ${EROFS_IMG} ${VERITY_IMG} <root_hash>"
@@ -105,17 +117,23 @@ if [ -z "${ROOTFS_DIR}" ] || [ ! -d "${ROOTFS_DIR}" ]; then
     exit 1
 fi
 
-for req in mkfs.erofs veritysetup python3 awk; do
+if [ "${AUDIT_ONLY}" -eq 1 ]; then
+    required_tools=(python3)
+else
+    required_tools=(mkfs.erofs veritysetup python3 awk)
+fi
+for req in "${required_tools[@]}"; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: missing required tool '${req}' (build with toolchain/Dockerfile)" >&2
         exit 1
     fi
 done
 
-# Enforce manifest forbidden paths, banned shell/interpreter basenames, zero private keys,
+# Enforce manifest forbidden paths, system_cotes binary parity (0755/0555 regular files,
+# no ntp-ctl supervised as a daemon), banned shell/interpreter basenames, zero private keys,
 # zero group/world-writable modes (umask determinism), zero SUID/SGID, zero broken/escaping
 # symlinks, and zero POSIX file capabilities (security.capability).
-python3 - "${ROOTFS_DIR}" "${REPO_ROOT}/image/rootfs-manifest.toml" <<'PY'
+python3 - "${ROOTFS_DIR}" "${REPO_ROOT}/image/rootfs-manifest.toml" "${ALLOW_MINIMAL_ROOTFS}" <<'PY'
 import os
 import re
 import stat
@@ -124,6 +142,7 @@ import tomllib
 
 rootfs = os.path.realpath(sys.argv[1])
 manifest_path = sys.argv[2]
+allow_minimal = sys.argv[3] == "1"
 
 with open(manifest_path, "rb") as fh:
     manifest = tomllib.load(fh)
@@ -131,6 +150,62 @@ forbidden = [p.lstrip("/") for p in manifest.get("policy", {}).get("forbidden_pa
 if not forbidden:
     print(f"ERROR: empty policy.forbidden_paths in {manifest_path}", file=sys.stderr)
     raise SystemExit(1)
+
+def check_staged_binary(abs_guest_path: str, label: str) -> None:
+    if not isinstance(abs_guest_path, str) or not abs_guest_path.startswith("/"):
+        print(f"ERROR: {label} must be an absolute path, got {abs_guest_path!r}", file=sys.stderr)
+        raise SystemExit(1)
+    candidate = os.path.normpath(os.path.join(rootfs, abs_guest_path.lstrip("/")))
+    if candidate != rootfs and not candidate.startswith(rootfs + os.sep):
+        print(f"ERROR: {label} escapes rootfs: {abs_guest_path}", file=sys.stderr)
+        raise SystemExit(1)
+    if not os.path.lexists(candidate):
+        print(f"ERROR: required {label} binary missing from staged rootfs: {abs_guest_path}", file=sys.stderr)
+        raise SystemExit(1)
+    st = os.lstat(candidate)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"ERROR: required {label} must be a regular non-symlink file: {abs_guest_path}", file=sys.stderr)
+        raise SystemExit(1)
+    mode = stat.S_IMODE(st.st_mode)
+    if mode not in (0o755, 0o555):
+        print(
+            f"ERROR: required {label} '{abs_guest_path}' must have mode 0755 or 0555, got {oct(mode)}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+sys_cotes = manifest.get("system_cotes", {})
+pid1_path = sys_cotes.get("pid1")
+if not pid1_path:
+    print(f"ERROR: missing system_cotes.pid1 in {manifest_path}", file=sys.stderr)
+    raise SystemExit(1)
+check_staged_binary(pid1_path, "system_cotes.pid1")
+
+if not allow_minimal:
+    daemons = sys_cotes.get("daemons", [])
+    if not daemons:
+        print(f"ERROR: empty system_cotes.daemons in {manifest_path}", file=sys.stderr)
+        raise SystemExit(1)
+    for dpath in daemons:
+        check_staged_binary(dpath, "system_cotes.daemons")
+
+cotes_toml_path = os.path.join(rootfs, "usr/lib/ibitus/system-cotes.toml")
+if os.path.lexists(cotes_toml_path):
+    if os.path.islink(cotes_toml_path):
+        print("ERROR: /usr/lib/ibitus/system-cotes.toml must not be a symlink", file=sys.stderr)
+        raise SystemExit(1)
+    with open(cotes_toml_path, "rb") as cfh:
+        cotes_cfg = tomllib.load(cfh)
+    for entry in cotes_cfg.get("cotes", []):
+        exec_path = entry.get("exec_path", "")
+        cname = entry.get("name", "<unnamed>")
+        if exec_path == "/usr/libexec/ibitus/ntp-ctl":
+            print(
+                f"ERROR: one-shot CLI '{exec_path}' must not be supervised as a [[cotes]] daemon ('{cname}')",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        check_staged_binary(exec_path, f"system-cotes.toml[{cname}]")
 
 banned_basenames = {
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
@@ -206,6 +281,11 @@ for dirpath, dirnames, filenames in os.walk(rootfs, followlinks=False):
     for name in sorted(dirnames) + sorted(filenames):
         audit_entry(os.path.join(dirpath, name))
 PY
+
+if [ "${AUDIT_ONLY}" -eq 1 ]; then
+    echo "PASS: rootfs pre-pack audit succeeded (${ROOTFS_DIR})"
+    exit 0
+fi
 
 export TZ=UTC
 export LC_ALL=C

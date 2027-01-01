@@ -906,7 +906,7 @@ PY
 chmod 0644 "${VM_ROOTFS}/usr/lib/ibitus/sysext-test.env"
 chmod -R go-w "${VM_ROOTFS}"
 
-"${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${VM_ROOTFS}" --out-dir "${VM_OUT}" >/dev/null
+"${SCRIPT_DIR}/build-erofs-verity.sh" --allow-minimal-rootfs --rootfs-dir "${VM_ROOTFS}" --out-dir "${VM_OUT}" >/dev/null
 "${SCRIPT_DIR}/build-uki-disk.sh" \
     --kernel "${KERNEL_IMG}" \
     --erofs "${VM_OUT}/ibitus-rootfs.erofs" \
