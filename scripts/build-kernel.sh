@@ -108,7 +108,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     exit 0
 fi
 
-for req in curl tar xz sha256sum gpgv python3 make gcc bc flex bison date awk; do
+for req in curl tar xz sha256sum gpgv python3 make gcc bc flex bison date awk pahole; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: missing required kernel build tool '${req}'" >&2
         exit 1
@@ -158,10 +158,11 @@ if [ "${PROFILE}" = "signed-modules" ]; then
     mod_key_sha="$(sha256sum "${MODULE_KEY_PATH}" | awk '{print $1}')"
 fi
 gcc_ver="$(gcc --version | head -n 1)"
+pahole_ver="$(pahole --version 2>/dev/null | head -n 1 || echo unknown)"
 inputs_digest="$(
     {
-        printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\nkcflags=%s\nkcppflags=%s\nllvm=%s\nllvm_ias=%s\ncc=%s\nld=%s\n' \
-            "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" \
+        printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\npahole=%s\nkcflags=%s\nkcppflags=%s\nllvm=%s\nllvm_ias=%s\ncc=%s\nld=%s\n' \
+            "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" "${pahole_ver}" \
             "${KCFLAGS:-}" "${KCPPFLAGS:-}" "${LLVM:-}" "${LLVM_IAS:-}" "${CC:-}" "${LD:-}"
         if [ -n "${mod_key_sha}" ]; then
             printf 'module_key=%s\n' "${mod_key_sha}"
@@ -369,8 +370,45 @@ if [ "${PROFILE}" = "monolithic" ] && [ -e "${BUILD_DIR}/certs/signing_key.pem" 
     exit 1
 fi
 
-echo "==> Compiling Linux ${KERNEL_VERSION} bzImage using $(nproc) jobs"
-make -C "${SRC_DIR}" O="${BUILD_DIR}" -j"$(nproc)" bzImage
+if [ "${PROFILE}" = "signed-modules" ]; then
+    echo "==> Compiling Linux ${KERNEL_VERSION} bzImage and signed modules using $(nproc) jobs"
+    MOD_INSTALL_DIR="${WORK_DIR}/modules"
+    mkdir -p "${MOD_INSTALL_DIR}"
+    make -C "${SRC_DIR}" O="${BUILD_DIR}" -j"$(nproc)" bzImage modules
+    make -C "${SRC_DIR}" O="${BUILD_DIR}" INSTALL_MOD_PATH="${MOD_INSTALL_DIR}" modules_install
+    python3 - "${MOD_INSTALL_DIR}" <<'PY'
+import glob, os, sys
+
+mod_root = sys.argv[1]
+magic = b"~Module signature appended~\n"
+expected_mods = [
+    "drivers/nvme/host/nvme-tcp.ko",
+    "drivers/scsi/iscsi_tcp.ko",
+    "drivers/md/dm-thin-pool.ko",
+    "drivers/md/dm-snapshot.ko",
+]
+errors = []
+for rel in expected_mods:
+    hits = glob.glob(os.path.join(mod_root, "lib/modules/*/kernel", rel))
+    if not hits:
+        errors.append(f"missing expected CSI module: {rel}")
+        continue
+    path = hits[0]
+    with open(path, "rb") as fh:
+        fh.seek(max(0, os.path.getsize(path) - len(magic)))
+        tail = fh.read()
+    if tail != magic:
+        errors.append(f"CSI module lacks kernel signature trailer: {path}")
+if errors:
+    for err in errors:
+        print(f"ERROR: {err}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"PASS: verified {len(expected_mods)} signed CSI loadable modules.")
+PY
+else
+    echo "==> Compiling Linux ${KERNEL_VERSION} bzImage using $(nproc) jobs"
+    make -C "${SRC_DIR}" O="${BUILD_DIR}" -j"$(nproc)" bzImage
+fi
 
 cp -f "${BUILD_DIR}/arch/x86/boot/bzImage" "${OUT_KERNEL}"
 printf '%s\n' "${inputs_digest}" > "${INPUTS_HASH_FILE}"

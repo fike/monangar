@@ -33,6 +33,7 @@ RUN apt-get update \
         musl-tools=1.2.5-3build1 \
         openssl=3.5.5-1ubuntu3.8 \
         ovmf=2025.11-3ubuntu7.4 \
+        pahole=1.31-2ubuntu1 \
         protobuf-compiler=3.21.12-15ubuntu1.1 \
         python3=3.14.3-0ubuntu2 \
         python3-pefile=2024.8.26-2.1 \

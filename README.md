@@ -32,11 +32,11 @@
 | Mode | Scripts | Network Behavior |
 | :--- | :--- | :--- |
 | **Online (downloads inputs)** | `build-kernel.sh`, `build-ntpd-rs.sh`, `package-release.sh` *(without `--offline`)* | Downloads PGP/SHA-256-pinned tarballs from `kernel.org` / upstream crates |
-| **Fully Offline** | `image/verify-manifest.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-sysext-e2e.sh` | Zero outbound network access required |
+| **Fully Offline** | `image/verify-manifest.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` | Zero outbound network access required |
 
 ## Verified `v0.2.0` Capabilities
 
-- **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols such as `CONFIG_MEMCG_V1`/`CONFIG_CPUSETS_V1`/`CONFIG_CGROUP_CPUACCT` unset + `cgroup_no_v1=all`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121`.
+- **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols such as `CONFIG_MEMCG_V1`/`CONFIG_CPUSETS_V1`/`CONFIG_CGROUP_CPUACCT` unset + `cgroup_no_v1=all`), enables the `v0.3.0` Kubernetes/Cilium/CSI profile (`CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_PSI=y`, `veth`/bridge/VLAN/VXLAN/Geneve/bonding/VRF/`nftables`, NVMe multipath, VirtIO-SCSI, `XFS`; signed `.ko` modules `NVME_TCP`/`ISCSI_TCP`/`DM_THIN_PROVISIONING`/`DM_SNAPSHOT` in `--profile signed-modules`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121` (`pahole` required for BTF).
 - **Signed Static `ntpd-rs` NTS Time Sync (`scripts/build-ntpd-rs.sh`):** Verifies pinned `ntpd-rs` `v1.9.0` SHA-256 checksums (`image/ntpd-rs.sha256`) and cross-compiles static-pie `musl` `ntp-daemon` and `ntp-ctl` with Network Time Security (NTS) enabled for `arond`'s fail-closed clock gate.
 - **Rootless Zero-Shell Image Assembly (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Refuses any SUID/SGID files or forbidden binaries (`/bin/sh`, `sshd`, `sudo`, `/etc/passwd`), packs deterministic `zstd` EROFS + `dm-verity`, signs `systemd-boot` and Slot A/B UKIs via `sbsign`/`sbverify`, and populates an **8 GiB** A/B GPT disk without `sudo` or loopback devices (with optional `--format-state` `ext4` or `--luks-keyfile` TPM2-ready LUKS2 on `/dev/vda6`).
 - **Measured Real-VM PoC-1 Run (`scripts/run-poc1-functional.sh`):** Boots QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 in **`5.723 s`** (`< 10.0 s` gate) with `ipisd` at **`1.28 MiB` RSS** (`< 8.0 MiB` gate), live `dm_verity_enforced = true`, `tpm_ready = true`, crash-safe `tecus` WAL saga commit (`confirm-boot`), and Cedar default-deny verification.
@@ -53,7 +53,7 @@
 | :--- | :--- |
 | [`kernel/`](./kernel) | Hardened Linux `6.12+` LTS KSPP fragment (`linux-6.12-kspp.config`) and immutable `.cmdline` |
 | [`image/`](./image) | 8 GiB A/B GPT layout (`partitions-ab.sfdisk`), rootfs invariant manifest (`rootfs-manifest.toml`), `ntpd-rs.sha256`, and verifier |
-| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh` |
+| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` |
 | [`toolchain/`](./toolchain) | Non-root container `Dockerfile` (`USER ibitus`) and host dependency detector (`check-host-deps.sh`) |
 | [`benchmarks/`](./benchmarks) | Rigorous benchmark methodology and machine-readable PoC-1 Go/No-Go gates (`poc1-gate.toml`) |
 | [`docs/`](./docs/README.md) | Script & partition documentation index linking cleanly to the main Diátaxis portal |
@@ -81,6 +81,7 @@ shellcheck image/verify-manifest.sh toolchain/check-host-deps.sh scripts/*.sh
 ./scripts/build-sysext.sh --dry-run
 ./scripts/run-v020-substrate-e2e.sh --dry-run
 ./scripts/run-sysext-e2e.sh --dry-run
+./scripts/run-kernel-caps-e2e.sh --dry-run
 ./scripts/test-sync-agents.sh
 uirapia scan . --git-history=auto
 
@@ -89,6 +90,7 @@ uirapia scan . --git-history=auto
 ./scripts/run-dogfood-e2e.sh
 ./scripts/run-v020-substrate-e2e.sh
 ./scripts/run-sysext-e2e.sh
+./scripts/run-kernel-caps-e2e.sh
 ```
 
 Automated gates live in [`.sumex/pipeline.ts`](./.sumex/pipeline.ts) with AppSec policy in [`uirapia.toml`](./uirapia.toml).

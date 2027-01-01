@@ -24,6 +24,7 @@ tools=(
     debugfs
     cryptsetup
     openssl
+    pahole
     musl-gcc
     shellcheck
 )
