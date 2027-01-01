@@ -24,6 +24,7 @@ RUN apt-get update \
         e2fsprogs=1.47.2-3ubuntu4 \
         erofs-utils=1.9.1-1 \
         fdisk=2.41.3-3ubuntu2.4 \
+        file=1:5.46-5build2 \
         flex=2.6.4-8.2build2 \
         git=1:2.53.0-1ubuntu1.2 \
         gpgv=2.4.8-4ubuntu3.2 \
@@ -36,15 +37,18 @@ RUN apt-get update \
         pahole=1.31-2ubuntu1 \
         protobuf-compiler=3.21.12-15ubuntu1.1 \
         python3=3.14.3-0ubuntu2 \
+        python3-cryptography=46.0.5-1ubuntu2.2 \
         python3-pefile=2024.8.26-2.1 \
         qemu-system-x86=1:10.2.1+ds-1ubuntu3.4 \
         sbsigntool=0.9.4-3.1ubuntu9 \
         shellcheck=0.11.0-2 \
         squashfs-tools=1:4.7.5-1 \
         swtpm=0.10.1+ds-1ubuntu3 \
+        swtpm-tools=0.10.1+ds-1ubuntu3 \
         systemd-boot-efi=259.9-0ubuntu0.1 \
         systemd-ukify=259.9-0ubuntu0.1 \
         xz-utils=5.8.3-1ubuntu0.1 \
+        zstd=1.5.7+dfsg-3ubuntu0.1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 ibitus \
     && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash ibitus \

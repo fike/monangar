@@ -15,6 +15,7 @@ LUKS_KEYFILE=""
 DAY0_SEED=""
 PCR_POLICY=""
 SLOT_B_TRIES=0
+PROD_PROFILE=0
 DISK_UUID_SEED="${IBITUS_DISK_UUID_SEED:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 DISK_SIZE_GIB="${IBITUS_DISK_SIZE_GIB:-8}"
@@ -32,7 +33,7 @@ SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-b
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] [--luks-keyfile PATH] \\
-           [--day0-seed PATH] [--pcr-policy PATH] [--slot-b-tries N] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
+           [--day0-seed PATH] [--pcr-policy PATH] [--slot-b-tries N] [--prod-profile] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
            --verity PATH --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
@@ -85,6 +86,10 @@ while [ "$#" -gt 0 ]; do
             require_arg "$@"
             SLOT_B_TRIES="$2"
             shift 2
+            ;;
+        --prod-profile)
+            PROD_PROFILE=1
+            shift
             ;;
         --disk-uuid-seed)
             require_arg "$@"
@@ -199,6 +204,9 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would create deterministic ${DISK_SIZE_GIB} GiB GPT image via sfdisk < image/partitions-ab.sfdisk and populate ESP/root-{a,b}/verity-{a,b}/ext4 rootlessly"
     if [ -n "${PCR_POLICY}" ]; then
         echo "[dry-run] Would embed signed PCR policy bundle ${PCR_POLICY} at ::/EFI/ibitus/pcr-policy.json"
+    fi
+    if [ "${PROD_PROFILE}" -eq 1 ]; then
+        echo "[dry-run] Would append strict production PID 1 flags: -- --require-luks2 --require-watchdog"
     fi
     exit 0
 fi
@@ -595,6 +603,9 @@ build_and_verify_slot_uki() {
     if [ -n "${EXTRA_CMDLINE}" ]; then
         full_cmdline="${full_cmdline} ${EXTRA_CMDLINE}"
     fi
+    if [ "${PROD_PROFILE}" -eq 1 ]; then
+        full_cmdline="${full_cmdline} -- --require-luks2 --require-watchdog"
+    fi
 
     rm -f "${uki_raw}" "${uki_out}"
     printf '%s\n' "${full_cmdline}" > "${cmdline_tmp}"
@@ -612,11 +623,12 @@ build_and_verify_slot_uki() {
 
     local inspected
     inspected="$(/usr/bin/python3 /usr/bin/ukify inspect "${uki_out}")"
-    /usr/bin/python3 - "${inspected}" "${BASE_CMDLINE}" "${dm_waitfor}" "${root_uuid}" "${verity_uuid}" "${ROOT_HASH}" "${SALT}" "${slot}" <<'PY'
+    /usr/bin/python3 - "${inspected}" "${BASE_CMDLINE}" "${dm_waitfor}" "${root_uuid}" "${verity_uuid}" "${ROOT_HASH}" "${SALT}" "${slot}" "${PROD_PROFILE}" <<'PY'
 import shlex
 import sys
 
-inspected, base_cmdline, expected_waitfor, root_uuid, verity_uuid, root_hash, salt, slot = sys.argv[1:9]
+inspected, base_cmdline, expected_waitfor, root_uuid, verity_uuid, root_hash, salt, slot, prod_flag = sys.argv[1:10]
+prod_profile = prod_flag == "1"
 
 cmdline_text = None
 lines = inspected.splitlines()
@@ -694,6 +706,17 @@ for needle in (
 ):
     if needle not in ct:
         raise SystemExit(f"ERROR: UKI dm-mod.create missing {needle!r}: {ct!r}")
+
+if prod_profile:
+    if "--" not in tokens:
+        raise SystemExit(f"ERROR: --prod-profile UKI missing '--' init arg separator: {tokens!r}")
+    sep_idx = tokens.index("--")
+    init_args = tokens[sep_idx + 1 :]
+    for req_flag in ("--require-luks2", "--require-watchdog"):
+        if req_flag not in init_args:
+            raise SystemExit(f"ERROR: --prod-profile UKI missing '{req_flag}' after '--': {init_args!r}")
+    if "--allow-ephemeral-state" in init_args:
+        raise SystemExit(f"ERROR: --prod-profile UKI must not contain '--allow-ephemeral-state': {init_args!r}")
 PY
 }
 

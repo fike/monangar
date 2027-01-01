@@ -115,6 +115,33 @@ echo "==> Testing build-uki-disk.sh negative guards & empty --extra-cmdline"
 BUILD_UKI="${SCRIPT_DIR}/build-uki-disk.sh"
 "${BUILD_UKI}" --dry-run --extra-cmdline "" --kernel /k --erofs /e --verity /v --verity-env /ve --uefi-key /uk --uefi-cert /uc >/dev/null
 echo "  PASS [--extra-cmdline \"\" accepted]"
+prod_dry="$("${BUILD_UKI}" --dry-run --prod-profile --extra-cmdline "" --kernel /k --erofs /e --verity /v --verity-env /ve --uefi-key /uk --uefi-cert /uc)"
+if ! grep -Fq -- "--require-luks2 --require-watchdog" <<< "${prod_dry}"; then
+    echo "FAIL: --prod-profile dry-run missing strict PID 1 flags: ${prod_dry}" >&2
+    exit 1
+fi
+echo "  PASS [--prod-profile dry-run emits --require-luks2 --require-watchdog]"
+
+echo "==> Testing enroll-ovmf-vars.sh non-snakeoil Secure Boot enrollment"
+if [ -f /usr/share/OVMF/OVMF_VARS_4M.fd ] && [ -f /usr/share/ovmf/PkKek-1-snakeoil.pem ] \
+    && /usr/bin/python3 -c 'import cryptography' >/dev/null 2>&1; then
+    CUSTOM_OVMF_DIR="${TMP_DIR}/ovmf-custom"
+    "${SCRIPT_DIR}/enroll-ovmf-vars.sh" --out-dir "${CUSTOM_OVMF_DIR}" >/dev/null
+    /usr/bin/python3 - "${CUSTOM_OVMF_DIR}" <<'PY'
+import os, subprocess, sys
+d = sys.argv[1]
+vars_buf = open(os.path.join(d, "OVMF_VARS_4M.custom.fd"), "rb").read()
+assert len(vars_buf) == 540_672
+for role in ("pk", "kek", "db"):
+    der = subprocess.check_output(["openssl", "x509", "-in", os.path.join(d, f"{role}.crt"), "-outform", "DER"])
+    assert der in vars_buf, f"missing {role} DER in custom OVMF_VARS"
+snake = subprocess.check_output(["openssl", "x509", "-in", "/usr/share/ovmf/PkKek-1-snakeoil.pem", "-outform", "DER"])
+assert snake not in vars_buf, "snakeoil cert leaked into custom OVMF_VARS!"
+PY
+    echo "  PASS [enroll-ovmf-vars.sh enrolled custom PK/KEK/db with zero snakeoil bytes]"
+else
+    echo "  [info] skipped enroll-ovmf-vars.sh test (OVMF templates or python3-cryptography unavailable)"
+fi
 
 # Negative test: --luks-keyfile with 31 bytes must fail closed.
 SHORT_KEY="${TMP_DIR}/short.key"
