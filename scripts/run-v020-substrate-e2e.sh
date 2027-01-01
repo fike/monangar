@@ -11,6 +11,8 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 
 DRY_RUN=0
@@ -359,7 +361,7 @@ PY
 
 echo "==> Step 4/5: Booting QEMU/KVM (--allow-reboot --smbios-seed --watchdog) and verifying 3-fail fallback to Slot A"
 rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
-t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+t0="$(ibitus_monotonic_now)"
 
 "${SCRIPT_DIR}/run-qemu-poc1.sh" \
     --reset-vars \
@@ -373,7 +375,7 @@ t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
 QEMU_PID=$!
 
 ENDPOINT="https://127.0.0.1:${HOST_PORT}"
-deadline="$(python3 -c 'import sys; print(float(sys.argv[1]) + float(sys.argv[2]))' "${t0}" "${BOOT_TIMEOUT_SECS}")"
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 node_info_json=""
 while true; do
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -389,10 +391,10 @@ while true; do
         --client-key "${PKI_DIR}/operator.key" \
         --timeout-secs 1 \
         --output json node info 2>/dev/null)"; then
-        t_fallback="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
+        t_fallback="$(ibitus_monotonic_elapsed "${t0}")"
         break
     fi
-    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
+    if ibitus_before_deadline "${deadline}"; then
         sleep 0.25
     else
         echo "ERROR: Timed out waiting for Slot A fallback after ${BOOT_TIMEOUT_SECS}s. Serial log:" >&2

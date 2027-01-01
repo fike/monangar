@@ -6,6 +6,8 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 ROOTFS_UUID="${IBITUS_EROFS_UUID:-11111111-2222-4333-8444-555555555555}"
@@ -71,25 +73,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! python3 - "${OUT_DIR}" "${REPO_ROOT}" <<'PY'
-import os, sys
-
-raw, repo_root = sys.argv[1], sys.argv[2]
-if not raw or not raw.strip():
-    raise SystemExit("ERROR: --out-dir must not be empty")
-if ".." in raw.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing --out-dir containing '..': {raw}")
-if os.path.islink(raw):
-    raise SystemExit(f"ERROR: refusing symlink --out-dir: {raw}")
-real = os.path.realpath(os.path.abspath(raw))
-real_repo = os.path.realpath(repo_root)
-home = os.path.realpath(os.path.expanduser("~"))
-in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
-blocked = {"/", home, real_repo, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home, real_repo))):
-    raise SystemExit(f"ERROR: refusing unsafe canonical --out-dir '{raw}' (resolved: '{real}')")
-PY
-then
+if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}"; then
     exit 2
 fi
 
@@ -112,8 +96,15 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     exit 0
 fi
 
-if [ -z "${ROOTFS_DIR}" ] || [ ! -d "${ROOTFS_DIR}" ]; then
+if [ -z "${ROOTFS_DIR}" ]; then
     echo "ERROR: --rootfs-dir must point to an existing staged rootfs directory" >&2
+    exit 1
+fi
+if ! ROOTFS_ABS="$(ibitus_reject_symlink_path "--rootfs-dir" "${ROOTFS_DIR}")"; then
+    exit 1
+fi
+if [ ! -d "${ROOTFS_ABS}" ]; then
+    echo "ERROR: --rootfs-dir must point to an existing non-symlink directory: ${ROOTFS_DIR}" >&2
     exit 1
 fi
 
@@ -129,11 +120,28 @@ for req in "${required_tools[@]}"; do
     fi
 done
 
+WORK_DIR=""
+STAGED_ROOT="${ROOTFS_ABS}"
+STRIP_XATTRS=0
+if [ "${AUDIT_ONLY}" -eq 0 ]; then
+    WORK_DIR="$(mktemp -d)"
+    # shellcheck disable=SC2329
+    cleanup() {
+        rm -rf "${WORK_DIR}"
+    }
+    trap cleanup EXIT
+    # Snapshot ROOTFS_DIR before auditing so audit and mkfs.erofs operate on identical inputs (no TOCTOU).
+    STAGED_ROOT="${WORK_DIR}/staged-root"
+    cp -a --no-dereference "${ROOTFS_ABS}" "${STAGED_ROOT}"
+    STRIP_XATTRS=1
+fi
+
 # Enforce manifest forbidden paths, system_cotes binary parity (0755/0555 regular files,
-# no ntp-ctl supervised as a daemon), banned shell/interpreter basenames, zero private keys,
-# zero group/world-writable modes (umask determinism), zero SUID/SGID, zero broken/escaping
-# symlinks, and zero POSIX file capabilities (security.capability).
-python3 - "${ROOTFS_DIR}" "${REPO_ROOT}/image/rootfs-manifest.toml" "${ALLOW_MINIMAL_ROOTFS}" <<'PY'
+# no ntp-ctl supervised as a daemon), banned shell/interpreter basenames (incl. versioned),
+# zero private keys (streaming scan, no size bypass), zero special files, zero group/world-writable
+# modes (umask determinism), zero SUID/SGID, zero broken/escaping symlinks, and fail-closed
+# xattr auditing/stripping matching scripts/build-sysext.sh.
+python3 - "${STAGED_ROOT}" "${REPO_ROOT}/image/rootfs-manifest.toml" "${ALLOW_MINIMAL_ROOTFS}" "${STRIP_XATTRS}" <<'PY'
 import os
 import re
 import stat
@@ -143,6 +151,7 @@ import tomllib
 rootfs = os.path.realpath(sys.argv[1])
 manifest_path = sys.argv[2]
 allow_minimal = sys.argv[3] == "1"
+strip_xattrs = sys.argv[4] == "1"
 
 with open(manifest_path, "rb") as fh:
     manifest = tomllib.load(fh)
@@ -209,10 +218,16 @@ if os.path.lexists(cotes_toml_path):
 
 banned_basenames = {
     "sh", "bash", "ash", "dash", "zsh", "ksh", "csh", "tcsh", "fish",
-    "busybox", "toybox", "env", "sshd", "ssh", "sudo", "su", "doas",
-    "python", "python3", "perl", "ruby", "nc", "ncat", "socat",
+    "busybox", "toybox", "env", "sshd", "ssh", "dropbear", "sudo", "su", "doas",
+    "pkexec", "nsenter", "chroot", "python", "python3", "perl", "ruby", "node",
+    "lua", "awk", "gawk", "mawk", "gcc", "cc", "clang", "curl", "wget", "nc",
+    "ncat", "socat",
 }
-private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+banned_versioned_re = re.compile(
+    r"^(sh|bash|ash|dash|zsh|ksh|csh|tcsh|fish|python|perl|ruby|node|lua|gawk|awk|gcc|clang|php|tclsh|wish)[0-9][0-9._-]*$"
+)
+private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
+private_key_exts = (".key", ".p12", ".pfx", ".agekey")
 
 for rel in forbidden:
     candidate = os.path.join(rootfs, rel)
@@ -241,13 +256,29 @@ def resolve_in_rootfs(link_path: str) -> str:
     return ""
 
 
+def check_no_private_key(path: str) -> None:
+    overlap = b""
+    chunk_size = 1024 * 1024
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            buf = overlap + chunk
+            if private_key_re.search(buf):
+                print(f"ERROR: PEM PRIVATE KEY material detected in immutable rootfs: {path}", file=sys.stderr)
+                raise SystemExit(1)
+            overlap = buf[-64:]
+
+
 def audit_entry(path: str) -> None:
     st = os.lstat(path)
     base = os.path.basename(path)
-    if path != rootfs and base.lower() in banned_basenames:
+    base_lower = base.lower()
+    if path != rootfs and (base_lower in banned_basenames or banned_versioned_re.match(base_lower)):
         print(f"ERROR: banned shell/interpreter basename '{base}' detected in staged rootfs: {path}", file=sys.stderr)
         raise SystemExit(1)
-    if path != rootfs and base.lower().endswith(".key"):
+    if path != rootfs and base_lower.endswith(private_key_exts):
         print(f"ERROR: forbidden private key file '{base}' detected in immutable rootfs: {path}", file=sys.stderr)
         raise SystemExit(1)
     if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
@@ -259,20 +290,26 @@ def audit_entry(path: str) -> None:
             file=sys.stderr,
         )
         raise SystemExit(1)
-    if stat.S_ISREG(st.st_mode) and st.st_size <= 1024 * 1024:
-        with open(path, "rb") as fh:
-            if private_key_re.search(fh.read()):
-                print(f"ERROR: PEM PRIVATE KEY material detected in immutable rootfs: {path}", file=sys.stderr)
-                raise SystemExit(1)
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        print(f"ERROR: unsupported special file type detected in staged rootfs: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    if not hasattr(os, "listxattr"):
+        print("ERROR: os.listxattr is required for fail-closed xattr auditing", file=sys.stderr)
+        raise SystemExit(1)
+    xattrs = os.listxattr(path, follow_symlinks=False)
+    if "security.capability" in xattrs:
+        print(f"ERROR: forbidden 'security.capability' xattr detected in staged rootfs: {path}", file=sys.stderr)
+        raise SystemExit(1)
+    if strip_xattrs:
+        for xa in xattrs:
+            if xa.startswith(("user.", "security.")):
+                os.removexattr(path, xa, follow_symlinks=False)
+    if stat.S_ISREG(st.st_mode):
+        check_no_private_key(path)
     if stat.S_ISLNK(st.st_mode):
         resolved = resolve_in_rootfs(path)
         if not resolved or not os.path.lexists(resolved):
             print(f"ERROR: broken or escaping symlink in staged rootfs: {path} -> {os.readlink(path)}", file=sys.stderr)
-            raise SystemExit(1)
-    if hasattr(os, "listxattr"):
-        xattrs = os.listxattr(path, follow_symlinks=False)
-        if "security.capability" in xattrs:
-            print(f"ERROR: forbidden 'security.capability' xattr detected in staged rootfs: {path}", file=sys.stderr)
             raise SystemExit(1)
 
 
@@ -293,7 +330,7 @@ export SOURCE_DATE_EPOCH
 
 mkdir -p "${OUT_DIR}"
 rm -f "${EROFS_IMG}" "${VERITY_IMG}" "${HASH_FILE}" "${VERITY_ENV}"
-mkfs.erofs -z "${COMPRESSION}" --all-root -T "${SOURCE_DATE_EPOCH}" -U "${ROOTFS_UUID}" "${EROFS_IMG}" "${ROOTFS_DIR}"
+mkfs.erofs -z "${COMPRESSION}" --all-root -T "${SOURCE_DATE_EPOCH}" -U "${ROOTFS_UUID}" "${EROFS_IMG}" "${STAGED_ROOT}"
 
 verity_out="$(
     veritysetup format \

@@ -26,6 +26,6 @@ Please report vulnerabilities privately via **[GitHub Security Advisories (Priva
 
 ## In-Scope Security Invariants
 
-- **Kernel Hardening:** Mandatory `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_DM_VERITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECURITY_LANDLOCK=y`, and immutable cmdline `lockdown=integrity sysctl.kernel.io_uring_disabled=2 cgroup_no_v1=all`.
+- **Kernel Hardening:** Mandatory `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_DM_VERITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_BPF_LSM=y`, `CONFIG_SECURITY_LANDLOCK=y`, and immutable cmdline `lockdown=integrity cgroup_no_v1=all` (with `kernel.io_uring_disabled=2` enforced by `ipisd`).
 - **Immutable Rootfs Guard:** Manifests reject `/bin/sh`, `/bin/bash`, `/usr/sbin/sshd`, `/usr/bin/sudo`, and require `forbid_suid_sgid = true`.
 - **No Embedded Signing Keys:** Production Secure Boot / UKI signing keys never reside in this repository.

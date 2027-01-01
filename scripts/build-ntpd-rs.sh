@@ -6,8 +6,13 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
 NTPD_VERSION="${IBITUS_NTPD_RS_VERSION:-1.9.0}"
+if ! ibitus_validate_semver_version "IBITUS_NTPD_RS_VERSION" "${NTPD_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'; then
+    exit 2
+fi
 TARBALL_NAME="ntpd-rs-${NTPD_VERSION}.tar.gz"
 TARBALL_URL="https://github.com/pendulum-project/ntpd-rs/archive/refs/tags/v${NTPD_VERSION}.tar.gz"
 PINNED_SHA_FILE="${REPO_ROOT}/image/ntpd-rs.sha256"
@@ -69,25 +74,7 @@ done
 guard_safe_dir() {
     local label="$1"
     local dir_path="$2"
-    if ! python3 - "${label}" "${dir_path}" "${REPO_ROOT}" <<'PY'
-import os, sys
-
-label, raw, repo_root = sys.argv[1], sys.argv[2], sys.argv[3]
-if not raw or not raw.strip():
-    raise SystemExit(f"ERROR: {label} must not be empty")
-if ".." in raw.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing {label} containing '..': {raw}")
-if os.path.islink(raw):
-    raise SystemExit(f"ERROR: refusing symlink {label}: {raw}")
-real = os.path.realpath(os.path.abspath(raw))
-real_repo = os.path.realpath(repo_root)
-home = os.path.realpath(os.path.expanduser("~"))
-in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
-blocked = {"/", home, real_repo, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home, real_repo))):
-    raise SystemExit(f"ERROR: refusing unsafe canonical {label} '{raw}' (resolved: '{real}')")
-PY
-    then
+    if ! ibitus_validate_safe_dir "${label}" "${dir_path}" "${REPO_ROOT}"; then
         exit 2
     fi
 }

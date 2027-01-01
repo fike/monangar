@@ -3,6 +3,7 @@
 /cache/
 /out/
 /build/
+/dist/
 /*.img
 /*.erofs
 /*.verity

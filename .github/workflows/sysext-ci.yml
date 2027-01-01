@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Sysext Userspace & Reproducibility CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: sysext-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  sysext-userspace:
+    name: Userspace Audit, Repro & Sysext E2E (no QEMU)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run sysext userspace & reproducibility suite (Ubuntu 26.04 container)
+        run: |
+          docker run --rm \
+            -v "${PWD}:/src:ro" \
+            ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y --no-install-recommends erofs-utils cryptsetup-bin openssl python3 gawk >/dev/null
+              cp -a /src /tmp/monangar-ci
+              chmod -R u-s,g-s,go-w /tmp/monangar-ci
+              cd /tmp/monangar-ci
+              ./scripts/test-rootfs-audit.sh
+              ./scripts/test-common-and-repro.sh
+              ./scripts/run-sysext-e2e.sh --skip-qemu
+            '

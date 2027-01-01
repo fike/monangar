@@ -7,6 +7,8 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 BUILD_SYSEXT="${SCRIPT_DIR}/build-sysext.sh"
 
 DRY_RUN=0
@@ -969,9 +971,9 @@ qemu-system-x86_64 \
     >"${SERIAL_LOG}" 2>&1 &
 QEMU_PID=$!
 
-deadline="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "${BOOT_TIMEOUT_SECS}")"
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while kill -0 "${QEMU_PID}" 2>/dev/null; do
-    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
+    if ibitus_before_deadline "${deadline}"; then
         sleep 0.2
     else
         echo "ERROR: QEMU sysext E2E timed out after ${BOOT_TIMEOUT_SECS}s. Serial log:" >&2
