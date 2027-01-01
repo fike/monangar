@@ -16,6 +16,7 @@ DAY0_SEED=""
 PCR_POLICY=""
 SLOT_B_TRIES=0
 PROD_PROFILE=0
+OS_VERSION="0.2.0"
 DISK_UUID_SEED="${IBITUS_DISK_UUID_SEED:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 DISK_SIZE_GIB="${IBITUS_DISK_SIZE_GIB:-8}"
@@ -33,7 +34,7 @@ SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-b
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] [--luks-keyfile PATH] \\
-           [--day0-seed PATH] [--pcr-policy PATH] [--slot-b-tries N] [--prod-profile] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
+           [--day0-seed PATH] [--pcr-policy PATH] [--slot-b-tries N] [--prod-profile] [--os-version X.Y.Z] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
            --verity PATH --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
@@ -90,6 +91,11 @@ while [ "$#" -gt 0 ]; do
         --prod-profile)
             PROD_PROFILE=1
             shift
+            ;;
+        --os-version)
+            require_arg "$@"
+            OS_VERSION="$2"
+            shift 2
             ;;
         --disk-uuid-seed)
             require_arg "$@"
@@ -157,7 +163,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}"; then
+if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}" --allow-tmp; then
+    exit 2
+fi
+if ! ibitus_validate_semver_version "--os-version" "${OS_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
     exit 2
 fi
 
@@ -406,8 +415,8 @@ DISK_IMG="${OUT_STAGE}/ibitus-disk.img"
 cat > "${OS_RELEASE_TMP}" <<EOF
 NAME="IbitusOS"
 ID=ibitusos
-VERSION_ID="0.2.0"
-PRETTY_NAME="IbitusOS 0.2.0"
+VERSION_ID="${OS_VERSION}"
+PRETTY_NAME="IbitusOS ${OS_VERSION}"
 EOF
 
 sign_pe_deterministic() {

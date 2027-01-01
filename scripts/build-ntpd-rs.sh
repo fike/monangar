@@ -74,13 +74,14 @@ done
 guard_safe_dir() {
     local label="$1"
     local dir_path="$2"
-    if ! ibitus_validate_safe_dir "${label}" "${dir_path}" "${REPO_ROOT}"; then
+    shift 2
+    if ! ibitus_validate_safe_dir "${label}" "${dir_path}" "${REPO_ROOT}" "$@"; then
         exit 2
     fi
 }
 
 guard_safe_dir "--cache-dir" "${CACHE_DIR}"
-guard_safe_dir "--out-dir" "${OUT_DIR}"
+guard_safe_dir "--out-dir" "${OUT_DIR}" --allow-tmp
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would verify ${TARBALL_NAME} SHA-256 against ${PINNED_SHA_FILE} in ${CACHE_DIR}"

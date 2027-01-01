@@ -73,7 +73,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}"; then
+if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}" --allow-tmp; then
     exit 2
 fi
 

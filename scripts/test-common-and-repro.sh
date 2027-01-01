@@ -173,6 +173,24 @@ if [ "${luks_rc}" -eq 0 ] || ! grep -Fq "at least 32 raw bytes" <<< "${luks_err}
 fi
 echo "  PASS [LUKS2 keyfile < 32 bytes rejected]"
 
+echo "==> Testing build-release-images.sh dry-run & negative guards"
+BUILD_REL_IMG="${SCRIPT_DIR}/build-release-images.sh"
+rel_dry="$("${BUILD_REL_IMG}" --dry-run --tag v0.3.0)"
+if ! grep -Fq "monangar-v0.3.0-disk-x86_64.img.zst" <<< "${rel_dry}" \
+    || ! grep -Fq "monangar-v0.3.0-installer-x86_64.iso" <<< "${rel_dry}"; then
+    echo "FAIL: build-release-images.sh --dry-run missing expected asset names: ${rel_dry}" >&2
+    exit 1
+fi
+if "${BUILD_REL_IMG}" --dry-run --tag v0.3.0 --uefi-key /tmp/snakeoil.key --uefi-cert /tmp/snakeoil.pem >/dev/null 2>&1; then
+    echo "FAIL: build-release-images.sh accepted snakeoil UEFI paths" >&2
+    exit 1
+fi
+if "${BUILD_REL_IMG}" --dry-run --tag v0.3.0 --require-uefi-key >/dev/null 2>&1; then
+    echo "FAIL: build-release-images.sh accepted --require-uefi-key without key/cert" >&2
+    exit 1
+fi
+echo "  PASS [build-release-images.sh dry-run & snakeoil/--require-uefi-key guards]"
+
 KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
 KERNEL_IMG="${IBITUS_KERNEL_IMG:-${REPO_ROOT}/cache/vmlinuz-${KERNEL_VERSION}-ibitus}"
 if [ -f "${KERNEL_IMG}" ] && command -v mkfs.erofs >/dev/null 2>&1 && command -v veritysetup >/dev/null 2>&1 \
@@ -255,6 +273,59 @@ if [ -f "${KERNEL_IMG}" ] && command -v mkfs.erofs >/dev/null 2>&1 && command -v
         exit 1
     fi
     echo "  PASS [--disk-uuid-seed produces distinct reproducible GPT/state UUIDs]"
+
+    if command -v zstd >/dev/null 2>&1 && command -v mmd >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1 \
+        && command -v mkfs.vfat >/dev/null 2>&1; then
+        echo "==> Testing 2-build bit-for-bit installer ISO/UKI/iPXE reproducibility"
+        INST_STUB="${REPO_TMP}/inst-stub"
+        printf 'stub-installer\n' > "${INST_STUB}"
+        chmod 0755 "${INST_STUB}"
+        INST_STATE="${REPO_TMP}/inst-state.ext4"
+        mkdir -p "${REPO_TMP}/inst-empty"
+        find "${REPO_TMP}/inst-empty" -exec touch -h -d "@1765641600" {} +
+        truncate -s 32M "${INST_STATE}"
+        E2FSPROGS_FAKE_TIME=1765641600 mkfs.ext4 -q -F \
+            -U 66666666-7777-4888-8999-aaaaaaaaaaaa \
+            -E "hash_seed=66666666-7777-4888-8999-aaaaaaaaaaaa,root_owner=0:0" \
+            -O ^orphan_file,^metadata_csum_seed \
+            -L ibitus-state \
+            -d "${REPO_TMP}/inst-empty" \
+            "${INST_STATE}" >/dev/null
+        INST_PCR="${REPO_TMP}/inst-pcr.json"
+        printf '{"version":1,"entries":[]}\n' > "${INST_PCR}"
+        for idx in 1 2; do
+            "${SCRIPT_DIR}/build-installer-media.sh" \
+                --os-version 0.3.0 \
+                --kernel "${KERNEL_IMG}" \
+                --installer-bin "${INST_STUB}" \
+                --partprobe-bin "${INST_STUB}" \
+                --erofs "${REPO_TMP}/erofs/ibitus-rootfs.erofs" \
+                --verity "${REPO_TMP}/erofs/ibitus-rootfs.verity" \
+                --verity-env "${REPO_TMP}/erofs/ibitus-rootfs.verity.env" \
+                --state-ext4 "${INST_STATE}" \
+                --pcr-policy "${INST_PCR}" \
+                --slot-a-uki "${REPO_TMP}/ecdsa-1/ibitus-slot-a.efi" \
+                --slot-b-uki "${REPO_TMP}/ecdsa-1/ibitus-slot-b.efi" \
+                --uefi-key "${EC_KEY}" \
+                --uefi-cert "${EC_CERT}" \
+                --luks-iterations 100000 \
+                --extra-cmdline "" \
+                --source-date-epoch 1765641600 \
+                --out-dir "${REPO_TMP}/inst-${idx}" >/dev/null
+            if [ "${idx}" -eq 1 ]; then
+                sleep 1
+            fi
+        done
+        for f in ibitus-installer.efi ibitus-installer.iso ibitus-installer.ipxe; do
+            h1="$(sha256sum "${REPO_TMP}/inst-1/${f}" | awk '{print $1}')"
+            h2="$(sha256sum "${REPO_TMP}/inst-2/${f}" | awk '{print $1}')"
+            if [ "${h1}" != "${h2}" ]; then
+                echo "FAIL [installer]: ${f} non-reproducible (${h1} != ${h2})" >&2
+                exit 1
+            fi
+        done
+        echo "  PASS [installer: bit-for-bit identical ibitus-installer.{efi,iso,ipxe}]"
+    fi
 else
     echo "  [info] skipped full UKI/disk 2-build reproducibility test (cached kernel or UKI tools unavailable)"
 fi
