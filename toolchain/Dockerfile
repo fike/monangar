@@ -36,12 +36,14 @@ RUN apt-get update \
         pahole=1.31-2ubuntu1 \
         protobuf-compiler=3.21.12-15ubuntu1.1 \
         python3=3.14.3-0ubuntu2 \
+        python3-cryptography=46.0.5-1ubuntu2.2 \
         python3-pefile=2024.8.26-2.1 \
         qemu-system-x86=1:10.2.1+ds-1ubuntu3.4 \
         sbsigntool=0.9.4-3.1ubuntu9 \
         shellcheck=0.11.0-2 \
         squashfs-tools=1:4.7.5-1 \
         swtpm=0.10.1+ds-1ubuntu3 \
+        swtpm-tools=0.10.1+ds-1ubuntu3 \
         systemd-boot-efi=259.9-0ubuntu0.1 \
         systemd-ukify=259.9-0ubuntu0.1 \
         xz-utils=5.8.3-1ubuntu0.1 \

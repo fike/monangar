@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+name: KVM E2E Suite
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: kvm-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  kvm-e2e:
+    name: Real QEMU/KVM E2E Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Verify /dev/kvm availability
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "ERROR: /dev/kvm unavailable on runner" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          ls -l /dev/kvm
+
+      - name: Checkout monangar
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: monangar
+          persist-credentials: false
+
+      - name: Checkout ibitus-os
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fike/ibitus-os
+          ref: main
+          path: ibitus-os
+          persist-credentials: false
+
+      - name: Cache kernel, ntpd-rs, and Cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            monangar/cache
+            ibitus-os/target
+            .cargo-cache
+          key: kvm-e2e-${{ runner.os }}-${{ hashFiles('monangar/kernel/**', 'monangar/image/ntpd-rs.sha256', 'monangar/toolchain/Dockerfile', 'ibitus-os/Cargo.lock') }}
+          restore-keys: |
+            kvm-e2e-${{ runner.os }}-
+
+      - name: Build reproducible monangar toolchain container
+        run: |
+          docker build -t monangar-toolchain:ci monangar/toolchain
+
+      - name: Run all 6 live QEMU/KVM E2E suites
+        run: |
+          mkdir -p "${PWD}/.cargo-cache"
+          docker run --rm \
+            --device /dev/kvm \
+            --user "$(id -u):$(id -g)" \
+            -v "${PWD}:/workspace" \
+            -e CARGO_HOME=/workspace/.cargo-cache \
+            -e HOME=/tmp/home \
+            -e IBITUS_OS_DIR=/workspace/ibitus-os \
+            -w /workspace/monangar \
+            monangar-toolchain:ci \
+            bash -euo pipefail -c '
+              mkdir -p "${HOME}"
+              ./scripts/run-poc1-functional.sh
+              ./scripts/run-dogfood-e2e.sh
+              ./scripts/run-v020-substrate-e2e.sh
+              ./scripts/run-sysext-e2e.sh --require-qemu
+              ./scripts/run-prod-profile-e2e.sh
+              ./scripts/run-ab-dr-e2e.sh
+            '
