@@ -6,9 +6,31 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-# shellcheck source=lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
-REPO_ID="monangar"
+REPO_ID="$(python3 - "$ROOT_DIR" <<'PY'
+import json, os, re, subprocess, sys
+root = sys.argv[1]
+harness = os.path.join(root, ".agents", "harness.json")
+if os.path.isfile(harness):
+    with open(harness, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("repo"):
+        print(data["repo"])
+        raise SystemExit(0)
+try:
+    url = subprocess.check_output(
+        ["git", "-C", root, "remote", "get-url", "origin"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    m = re.search(r"[:/]([^/]+?)(?:\.git)?$", url)
+    if m:
+        print(m.group(1))
+        raise SystemExit(0)
+except Exception:
+    pass
+print(os.path.basename(root))
+PY
+)"
 TAG="${SUMEX_RELEASE_TAG:-${RELEASE_TAG:-}}"
 OUT_DIR=""
 VERIFY_ONLY=0
@@ -136,7 +158,40 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
 fi
 
 validate_out_dir() {
-  ibitus_validate_safe_dir "--out" "$1" "$ROOT_DIR" --allow-tmp
+  python3 - "$1" "$ROOT_DIR" <<'PY'
+import os
+import sys
+
+raw_out, repo_root = sys.argv[1:3]
+if not raw_out or not raw_out.strip():
+    raise SystemExit("ERROR: --out directory must not be empty")
+if ".." in raw_out.replace("\\", "/").split("/"):
+    raise SystemExit(f"ERROR: refusing --out path containing '..': {raw_out}")
+cleaned = raw_out.rstrip("/") or "/"
+abs_out = os.path.abspath(cleaned)
+probe = "/"
+for part in abs_out.strip("/").split("/"):
+    if not part:
+        continue
+    probe = os.path.join(probe, part)
+    if os.path.islink(probe):
+        raise SystemExit(f"ERROR: refusing symlink component '{probe}' in --out target: {raw_out}")
+
+real_repo = os.path.realpath(repo_root)
+real_out = os.path.realpath(abs_out)
+home = os.path.realpath(os.path.expanduser("~"))
+tmp_roots = [os.path.realpath("/tmp")]
+if os.environ.get("TMPDIR"):
+    tmp_roots.append(os.path.realpath(os.environ["TMPDIR"]))
+
+if real_out in ("/", home, real_repo):
+    raise SystemExit(f"ERROR: refusing dangerous --out directory: {raw_out}")
+
+in_repo = real_out.startswith(real_repo + os.sep)
+in_tmp = any(real_out != t and real_out.startswith(t + os.sep) for t in tmp_roots)
+if not (in_repo or in_tmp):
+    raise SystemExit(f"ERROR: --out must resolve strictly under {real_repo}/ or /tmp/: {raw_out}")
+PY
 }
 
 if [[ -n "$OUT_DIR" ]]; then
@@ -224,6 +279,19 @@ case "$REPO_ID" in
     ;;
   ibitus-os)
     TARGET_ROOT="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+    # Fail-closed production feature guard: forbid dev/test features in release binaries (#158).
+    forbidden_re='synthetic-telemetry|test-mocks|test-hooks'
+    if cargo tree -e features,no-dev --locked \
+      --target x86_64-unknown-linux-musl \
+      -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand \
+      | grep -E "$forbidden_re"; then
+      echo "ERROR: forbidden test feature detected in musl release dependency graph" >&2
+      exit 1
+    fi
+    if cargo tree -e features,no-dev --locked -p ibctl | grep -E "$forbidden_re"; then
+      echo "ERROR: forbidden test feature detected in ibctl release dependency graph" >&2
+      exit 1
+    fi
     CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked \
       --target x86_64-unknown-linux-musl \
       -p ipisd -p oquenad -p pisasud -p arond -p pisand -p ocad -p maiand
@@ -237,6 +305,8 @@ case "$REPO_ID" in
     MUSL_BIN="${TARGET_ROOT}/x86_64-unknown-linux-musl/release"
     cp \
       "${MUSL_BIN}/ipisd" \
+      "${MUSL_BIN}/ibitus-cryptsetup" \
+      "${MUSL_BIN}/ibitus-install" \
       "${MUSL_BIN}/oquenad" \
       "${MUSL_BIN}/pisasud" \
       "${MUSL_BIN}/arond" \
@@ -258,7 +328,7 @@ case "$REPO_ID" in
     STAGE_DIR="${OUT_ABS}/${STAGE_NAME}"
     rm -rf "$STAGE_DIR"
     mkdir -p "$STAGE_DIR"
-    cp -R kernel image scripts tools toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
+    cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
       -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"

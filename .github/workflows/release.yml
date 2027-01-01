@@ -51,7 +51,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           ./scripts/verify.sh --strict
-          ./scripts/release-check.sh --tag "$RELEASE_TAG"
+          ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
 
       - name: Package deterministic image factory archive & CycloneDX 1.6 SBOM
         env:
