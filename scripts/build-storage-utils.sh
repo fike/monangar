@@ -13,14 +13,14 @@ source "${SCRIPT_DIR}/lib/common.sh"
 DRY_RUN=0
 OUT_DIR="${REPO_ROOT}/out/storage-utils"
 SRC_DIR="${REPO_ROOT}/tools/storage-utils"
-TOOLS=(losetup veritysetup blkdiscard ibitus-dm-crypt)
+TOOLS=(losetup veritysetup blkdiscard ibitus-dm-crypt ibitus-partprobe)
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--out-dir DIR]
 
 Builds reproducible zero-dependency static-pie musl binaries for:
-  losetup, veritysetup, blkdiscard, ibitus-dm-crypt
+  losetup, veritysetup, blkdiscard, ibitus-dm-crypt, ibitus-partprobe
 EOF
 }
 
