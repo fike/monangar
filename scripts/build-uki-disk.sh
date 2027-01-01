@@ -582,7 +582,7 @@ build_and_verify_slot_uki() {
 
     local dm_waitfor="PARTUUID=${root_uuid},PARTUUID=${verity_uuid}"
     local dm_table="verity-root,,,ro, 0 ${NUM_SECTORS} verity 1 PARTUUID=${root_uuid} PARTUUID=${verity_uuid} 4096 4096 ${DATA_BLOCKS} ${HASH_START_BLOCK} sha256 ${ROOT_HASH} ${SALT} 1 restart_on_corruption"
-    local full_cmdline="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.waitfor=${dm_waitfor} dm-mod.create=\"${dm_table}\" root=/dev/dm-0 rootfstype=erofs rootwait"
+    local full_cmdline="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.waitfor=${dm_waitfor} dm-mod.create=\"${dm_table}\" root=/dev/dm-0 rootfstype=erofs rootwait ibitus.slot=${slot}"
     if [ -n "${EXTRA_CMDLINE}" ]; then
         full_cmdline="${full_cmdline} ${EXTRA_CMDLINE}"
     fi
@@ -603,11 +603,11 @@ build_and_verify_slot_uki() {
 
     local inspected
     inspected="$(/usr/bin/python3 /usr/bin/ukify inspect "${uki_out}")"
-    /usr/bin/python3 - "${inspected}" "${BASE_CMDLINE}" "${dm_waitfor}" "${root_uuid}" "${verity_uuid}" "${ROOT_HASH}" "${SALT}" <<'PY'
+    /usr/bin/python3 - "${inspected}" "${BASE_CMDLINE}" "${dm_waitfor}" "${root_uuid}" "${verity_uuid}" "${ROOT_HASH}" "${SALT}" "${slot}" <<'PY'
 import shlex
 import sys
 
-inspected, base_cmdline, expected_waitfor, root_uuid, verity_uuid, root_hash, salt = sys.argv[1:8]
+inspected, base_cmdline, expected_waitfor, root_uuid, verity_uuid, root_hash, salt, slot = sys.argv[1:9]
 
 cmdline_text = None
 lines = inspected.splitlines()
@@ -645,6 +645,7 @@ required_tokens = set(base_cmdline.split()) | {
     "root=/dev/dm-0",
     "rootfstype=erofs",
     "rootwait",
+    f"ibitus.slot={slot}",
 }
 missing = sorted(required_tokens - token_set)
 if missing:
@@ -762,21 +763,13 @@ cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/systemd/systemd-bootx64.efi"
 cp -f "${UKI_OUT_A}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-a.efi"
 if [ "${SLOT_B_TRIES}" -gt 0 ]; then
     cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b+${SLOT_B_TRIES}.efi"
-    cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
+fi
+cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
 default ibitus-slot-*.efi
 timeout 0
 editor no
 console-mode keep
 EOF
-else
-    cp -f "${UKI_OUT_B}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b.efi"
-    cat > "${ESP_STAGE}/loader/loader.conf" <<'EOF'
-default ibitus-slot-a.efi
-timeout 0
-editor no
-console-mode keep
-EOF
-fi
 if [ -n "${DAY0_SEED}" ]; then
     if [ -L "${DAY0_SEED}" ] || [ ! -f "${DAY0_SEED}" ]; then
         echo "ERROR: --day0-seed must be a regular non-symlink file: '${DAY0_SEED}'" >&2

@@ -17,11 +17,16 @@ trap cleanup EXIT
 make_valid_rootfs() {
     local dest="$1"
     rm -rf "${dest}"
-    mkdir -p "${dest}/usr/libexec/ibitus" "${dest}/usr/lib/ibitus"
+    mkdir -p "${dest}/usr/libexec/ibitus" "${dest}/usr/lib/ibitus" "${dest}/usr/sbin"
     local bin
     for bin in ipisd oquenad arond ocad pisand maiand pisasud ntp-daemon ntp-ctl; do
         printf '#!/bin/empty\n' > "${dest}/usr/libexec/ibitus/${bin}"
         chmod 0755 "${dest}/usr/libexec/ibitus/${bin}"
+    done
+    local util
+    for util in cryptsetup ibitus-dm-crypt losetup veritysetup blkdiscard; do
+        printf '#!/bin/empty\n' > "${dest}/usr/sbin/${util}"
+        chmod 0755 "${dest}/usr/sbin/${util}"
     done
     cat > "${dest}/usr/lib/ibitus/system-cotes.toml" <<'EOF'
 # SPDX-License-Identifier: Apache-2.0
@@ -68,6 +73,11 @@ echo "  PASS [positive: valid full rootfs]: accepted"
 make_valid_rootfs "${ROOTFS}"
 rm -f "${ROOTFS}/usr/libexec/ibitus/ntp-daemon"
 expect_audit_fail "negative: missing ntp-daemon" "${ROOTFS}" "missing from staged rootfs: /usr/libexec/ibitus/ntp-daemon"
+
+# Negative 1b: missing storage utility declared in rootfs-manifest.toml
+make_valid_rootfs "${ROOTFS}"
+rm -f "${ROOTFS}/usr/sbin/cryptsetup"
+expect_audit_fail "negative: missing cryptsetup" "${ROOTFS}" "missing from staged rootfs: /usr/sbin/cryptsetup"
 
 # Negative 2: non-executable daemon mode (0644)
 make_valid_rootfs "${ROOTFS}"

@@ -141,6 +141,8 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
   ./scripts/test-rootfs-audit.sh
   ./scripts/test-common-and-repro.sh
+  ./scripts/test-storage-utils.sh
+  ./scripts/build-storage-utils.sh --dry-run
   ./scripts/build-erofs-verity.sh --dry-run
   ./scripts/build-sysext.sh --dry-run
   ./scripts/build-kernel.sh --dry-run
@@ -149,6 +151,7 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./scripts/run-qemu-poc1.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-luks2-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
   ./scripts/run-sysext-e2e.sh --dry-run
 fi

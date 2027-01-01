@@ -489,6 +489,29 @@ else:
         if req_daemon not in daemons:
             fail("manifest-required", f"system_cotes.daemons missing '{req_daemon}'")
 
+storage_utils = manifest.get("storage_utils", {})
+storage_bins = storage_utils.get("binaries")
+if not isinstance(storage_bins, list) or not storage_bins:
+    fail("manifest-required", "storage_utils.binaries must be non-empty")
+else:
+    seen_storage = set()
+    for sb in storage_bins:
+        if not isinstance(sb, str) or not sb.startswith("/usr/sbin/"):
+            fail("manifest-required", f"storage_utils.binaries entry '{sb}' must reside under /usr/sbin/")
+        elif sb in seen_storage:
+            fail("manifest-required", f"duplicate storage_utils.binaries entry '{sb}'")
+        else:
+            seen_storage.add(sb)
+    for req_util in (
+        "/usr/sbin/cryptsetup",
+        "/usr/sbin/ibitus-dm-crypt",
+        "/usr/sbin/losetup",
+        "/usr/sbin/veritysetup",
+        "/usr/sbin/blkdiscard",
+    ):
+        if req_util not in storage_bins:
+            fail("manifest-required", f"storage_utils.binaries missing '{req_util}'")
+
 forbidden_paths = set(manifest.get("policy", {}).get("forbidden_paths", []))
 for required_forbid in ("/bin/sh", "/usr/sbin/sshd", "/usr/bin/sudo", "/etc/passwd"):
     if required_forbid not in forbidden_paths:

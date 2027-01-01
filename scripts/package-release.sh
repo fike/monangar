@@ -258,7 +258,7 @@ case "$REPO_ID" in
     STAGE_DIR="${OUT_ABS}/${STAGE_NAME}"
     rm -rf "$STAGE_DIR"
     mkdir -p "$STAGE_DIR"
-    cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
+    cp -R kernel image scripts tools toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
       -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"

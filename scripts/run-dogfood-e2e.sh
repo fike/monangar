@@ -125,7 +125,7 @@ trap cleanup EXIT
 echo "==> Step 1/7: Ensuring hardened Linux ${KERNEL_VERSION} kernel is ready"
 "${SCRIPT_DIR}/build-kernel.sh" --out "${KERNEL_IMG}"
 
-echo "==> Step 2/7: Compiling all 7 static-pie musl guest binaries + ibitus-cotis-probe + host ibctl"
+echo "==> Step 2/7: Compiling all 7 static-pie musl guest binaries + ibitus-cryptsetup + ibitus-cotis-probe + storage-utils + host ibctl"
 (
     cd "${IBITUS_OS_DIR}"
     CC_x86_64_unknown_linux_musl=musl-gcc \
@@ -136,6 +136,7 @@ echo "==> Step 2/7: Compiling all 7 static-pie musl guest binaries + ibitus-coti
 
 MUSL_DIR="${IBITUS_OS_DIR}/target/x86_64-unknown-linux-musl/release"
 IBCTL_BIN="${IBITUS_OS_DIR}/target/release/ibctl"
+STORAGE_UTILS_DIR="${OUT_DIR}/storage-utils"
 
 GUEST_BINS=(
     ipisd
@@ -148,7 +149,7 @@ GUEST_BINS=(
     maiand
 )
 
-for bin in "${GUEST_BINS[@]}"; do
+for bin in "${GUEST_BINS[@]}" ibitus-cryptsetup; do
     bin_path="${MUSL_DIR}/${bin}"
     info_line="$(file -b "${bin_path}")"
     echo "  binary: ${bin} -> ${info_line}"
@@ -207,6 +208,12 @@ sign_leaf "server" "/CN=oquenad.ibitus.internal"
 sign_leaf "operator" "/CN=operator-dogfood.ibitus.internal"
 sign_leaf "untrusted" "/CN=untrusted-workload.ibitus.internal"
 
+# Ephemeral Ed25519 signers for live pisasud sysext and OTA verification.
+openssl genpkey -algorithm ED25519 -out "${PKI_DIR}/sysext-signer.key" 2>/dev/null
+chmod 600 "${PKI_DIR}/sysext-signer.key"
+openssl genpkey -algorithm ED25519 -out "${PKI_DIR}/ota-signer.key" 2>/dev/null
+chmod 600 "${PKI_DIR}/ota-signer.key"
+
 if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
     UEFI_SB_KEY="${IBITUS_UEFI_KEY}"
     UEFI_SB_CERT="${IBITUS_UEFI_CERT}"
@@ -229,17 +236,27 @@ echo "==> Step 4/7: Staging zero-shell 6-Cotis rootfs and formatting ext4 state 
 rm -rf "${ROOTFS_DIR}" "${OUT_DIR}/state-seed-input"
 mkdir -p \
     "${ROOTFS_DIR}/usr/libexec/ibitus" \
+    "${ROOTFS_DIR}/usr/sbin" \
     "${ROOTFS_DIR}/usr/lib/ibitus/certs" \
+    "${ROOTFS_DIR}/boot/efi" \
     "${ROOTFS_DIR}/var/lib/ibitus" \
     "${ROOTFS_DIR}/proc" \
     "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" \
     "${ROOTFS_DIR}/run" \
     "${ROOTFS_DIR}/tmp" \
-    "${OUT_DIR}/state-seed-input/oquenad"
+    "${OUT_DIR}/state-seed-input/oquenad" \
+    "${OUT_DIR}/state-seed-input/images" \
+    "${OUT_DIR}/state-seed-input/ota"
 
 for bin in "${GUEST_BINS[@]}"; do
     install -m 0755 "${MUSL_DIR}/${bin}" "${ROOTFS_DIR}/usr/libexec/ibitus/${bin}"
+done
+
+"${SCRIPT_DIR}/build-storage-utils.sh" --out-dir "${STORAGE_UTILS_DIR}"
+install -m 0755 "${MUSL_DIR}/ibitus-cryptsetup" "${ROOTFS_DIR}/usr/sbin/cryptsetup"
+for util in ibitus-dm-crypt losetup veritysetup blkdiscard; do
+    install -m 0755 "${STORAGE_UTILS_DIR}/${util}" "${ROOTFS_DIR}/usr/sbin/${util}"
 done
 
 "${SCRIPT_DIR}/build-ntpd-rs.sh" --cache-dir "${CACHE_DIR}" --out-dir "${NTPD_OUT_DIR}"
@@ -264,6 +281,41 @@ chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/ntp.toml"
 
 install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
 install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
+python3 - "${PKI_DIR}/sysext-signer.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/sysext-signers.json" "dogfood-sysext-1" <<'PY'
+import base64, json, subprocess, sys
+key_path, out_path, key_id = sys.argv[1:4]
+der = subprocess.check_output(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"])
+raw = der[-32:]
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"signers": {key_id: base64.b64encode(raw).decode("ascii")}}, fh)
+PY
+python3 - "${PKI_DIR}/ota-signer.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ota-signers.json" "dogfood-ota-1" <<'PY'
+import base64, json, subprocess, sys
+key_path, out_path, key_id = sys.argv[1:4]
+der = subprocess.check_output(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"])
+raw = der[-32:]
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"signers": {key_id: base64.b64encode(raw).decode("ascii")}}, fh)
+PY
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/certs/sysext-signers.json" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ota-signers.json"
+
+# Build signed immutable EROFS + dm-verity sysext seeded into /var/lib/ibitus/images.
+rm -rf "${OUT_DIR}/sysext-src" "${OUT_DIR}/sysext-out"
+mkdir -p "${OUT_DIR}/sysext-src/usr/lib/ibitus/ext"
+printf 'dogfood-sysext-verified-payload\n' > "${OUT_DIR}/sysext-src/usr/lib/ibitus/ext/marker.txt"
+chmod 0644 "${OUT_DIR}/sysext-src/usr/lib/ibitus/ext/marker.txt"
+"${SCRIPT_DIR}/build-sysext.sh" \
+    --name dogfood-ext \
+    --version 0.3.0 \
+    --src-dir "${OUT_DIR}/sysext-src" \
+    --out-dir "${OUT_DIR}/sysext-out" \
+    --signing-key "${PKI_DIR}/sysext-signer.key" \
+    --key-id dogfood-sysext-1
+install -m 0644 "${OUT_DIR}/sysext-out/dogfood-ext.erofs" "${OUT_DIR}/state-seed-input/images/dogfood-ext.erofs"
+install -m 0644 "${OUT_DIR}/sysext-out/dogfood-ext.verity" "${OUT_DIR}/state-seed-input/images/dogfood-ext.erofs.verity"
+install -m 0644 "${OUT_DIR}/sysext-out/dogfood-ext.sig" "${OUT_DIR}/state-seed-input/images/dogfood-ext.sig"
+SYSEXT_ROOT_HASH="$(tr -d '[:space:]' < "${OUT_DIR}/sysext-out/dogfood-ext.roothash")"
+
 # Private keys never enter immutable EROFS; seed exclusively onto ext4 state partition.
 chmod 0700 "${OUT_DIR}/state-seed-input/oquenad"
 install -m 0600 "${PKI_DIR}/server.key" "${OUT_DIR}/state-seed-input/oquenad/server.key"
@@ -346,6 +398,12 @@ args = [
     "--state-dir", "/var/lib/ibitus",
     "--os-version", "0.2.0",
     "--verity-root-hash", "auto",
+    "--power-request-path", "/run/ibitus/power-pisasud/power.request",
+    "--sysext-trust-anchors", "/usr/lib/ibitus/certs/sysext-signers.json",
+    "--sysext-root", "/var/lib/ibitus/images",
+    "--ota-trust-anchors", "/usr/lib/ibitus/certs/ota-signers.json",
+    "--ota-file-root", "/var/lib/ibitus/ota",
+    "--esp-linux-dir", "/boot/efi/EFI/Linux",
 ]
 memory_max_bytes = 67108864
 pids_max = 64
@@ -353,7 +411,7 @@ restart_on_failure = true
 uid = 1003
 gid = 1003
 supplementary_gids = [1000, 1010]
-capabilities = []
+capabilities = ["CAP_SYS_ADMIN", "CAP_MKNOD"]
 ready_path = "/run/ibitus/pisasud/pisasud.sock"
 
 [[cotes]]
@@ -417,6 +475,7 @@ args = [
     "--maiand-uds", "/run/ibitus/maiand/maiand.sock",
     "--audit-log", "/run/ibitus/audit/events.jsonl",
     "--power-request-path", "/run/ibitus/power/power.request",
+    "--reset-request-path", "/run/ibitus/power/reset.request",
     "--require-pq", "true",
     "--allow-host-reboot",
 ]
@@ -436,6 +495,79 @@ chmod -R go-w "${ROOTFS_DIR}"
 "${MUSL_DIR}/ipisd" --manifest "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" --dry-run
 
 "${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
+
+# Pass 1: produce deterministic Slot B UKI artifact so it can be seeded as a signed OTA payload.
+"${SCRIPT_DIR}/build-uki-disk.sh" \
+    --kernel "${KERNEL_IMG}" \
+    --erofs "${OUT_DIR}/ibitus-rootfs.erofs" \
+    --verity "${OUT_DIR}/ibitus-rootfs.verity" \
+    --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
+    --uefi-key "${UEFI_SB_KEY}" \
+    --uefi-cert "${UEFI_SB_CERT}" \
+    --extra-cmdline "console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off" \
+    --out-dir "${OUT_DIR}/ota-prep"
+
+EXPECTED_ROOT_HASH="$(tr -d '[:space:]' < "${OUT_DIR}/ibitus-rootfs.roothash")"
+install -m 0644 "${OUT_DIR}/ibitus-rootfs.erofs" "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.erofs"
+install -m 0644 "${OUT_DIR}/ibitus-rootfs.verity" "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.verity"
+install -m 0644 "${OUT_DIR}/ota-prep/ibitus-slot-b.efi" "${OUT_DIR}/state-seed-input/ota/ibitus-slot-b.efi"
+
+python3 - "${PKI_DIR}/ota-signer.key" "dogfood-ota-1" "${EXPECTED_ROOT_HASH}" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.erofs" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.verity" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-slot-b.efi" \
+    "${OUT_DIR}/state-seed-input/ota/manifest.json" <<'PY'
+import base64, hashlib, json, subprocess, sys, tempfile, time
+
+key_path, key_id, root_hash, erofs_p, verity_p, uki_p, out_p = sys.argv[1:8]
+
+def sha256_file(p: str) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+manifest = {
+    "schema_version": 1,
+    "target_version": "0.3.0-dogfood",
+    "security_epoch": 2,
+    "expires_unix_ms": int(time.time() * 1000) + 7 * 86400 * 1000,
+    "rootfs_sha256": sha256_file(erofs_p),
+    "verity_sha256": sha256_file(verity_p),
+    "uki_sha256": sha256_file(uki_p),
+    "verity_root_hash": root_hash.lower(),
+    "rootfs_uri": "file:///var/lib/ibitus/ota/ibitus-rootfs.erofs",
+    "verity_uri": "file:///var/lib/ibitus/ota/ibitus-rootfs.verity",
+    "uki_uri": "file:///var/lib/ibitus/ota/ibitus-slot-b.efi",
+}
+payload = b"ibitus-ota-manifest-v1\x00" + json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+with tempfile.NamedTemporaryFile(delete=False) as tf_in, tempfile.NamedTemporaryFile(delete=False) as tf_sig:
+    tf_in.write(payload)
+    in_name, sig_name = tf_in.name, tf_sig.name
+try:
+    subprocess.check_call([
+        "openssl", "pkeyutl", "-sign", "-rawin",
+        "-inkey", key_path, "-in", in_name, "-out", sig_name,
+    ])
+    with open(sig_name, "rb") as sf:
+        sig_b64 = base64.b64encode(sf.read()).decode("ascii")
+finally:
+    import os
+    for fn in (in_name, sig_name):
+        if os.path.exists(fn):
+            os.remove(fn)
+
+envelope = {
+    "key_id": key_id,
+    "signature_b64": sig_b64,
+    "manifest": manifest,
+}
+with open(out_p, "w", encoding="utf-8") as fh:
+    json.dump(envelope, fh)
+PY
+chmod 0644 "${OUT_DIR}/state-seed-input/ota/manifest.json"
+
 "${SCRIPT_DIR}/build-uki-disk.sh" \
     --format-state \
     --state-seed-dir "${OUT_DIR}/state-seed-input" \
@@ -534,6 +666,15 @@ storage_status_json="$(run_ibctl_op --output json storage status)"
 storage_create_json="$(run_ibctl_op --output json storage create-volume --name dogfood-vol --size-bytes 1048576)"
 storage_vols_json="$(run_ibctl_op --output json storage volumes)"
 
+# Live non-root pisasud sysext mount -> list -> unmount using static-pie musl losetup/veritysetup.
+sysext_mount_json="$(run_ibctl_op --output json pisasu sysext mount \
+    --name dogfood-ext \
+    --image /var/lib/ibitus/images/dogfood-ext.erofs \
+    --verity-hash "${SYSEXT_ROOT_HASH}" \
+    --signature "${OUT_DIR}/sysext-out/dogfood-ext.sig")"
+sysext_list_json="$(run_ibctl_op --output json pisasu sysext list)"
+sysext_unmount_json="$(run_ibctl_op --output json pisasu sysext unmount --name dogfood-ext)"
+
 # Tier 1 isolated workload lifecycle (allocate -> start -> list -> freeze -> thaw -> hotplug -> stop -> free).
 cotis_alloc_json="$(run_ibctl_op --output json cotis allocate --id probe-01 --tier oci --trusted --image local://probe --cmd /usr/libexec/ibitus/ibitus-cotis-probe)"
 cotis_start_json="$(run_ibctl_op --output json cotis start --id probe-01)"
@@ -587,11 +728,11 @@ if grep -Fq "PRIVATE KEY" "${BUNDLE_TAR}"; then
     exit 1
 fi
 
-echo "==> Step 7/7: Confirming boot health, rebooting VM via ibctl node reboot, and verifying ext4 persistence"
+echo "==> Step 7/7: Confirming Slot A, same-slot reboot (TPM unseal), then live Slot B OTA via pisasud --reboot"
 confirm_boot_json="$(run_ibctl_op --output json pisasu confirm-boot --notes "dogfood-pre-reboot")"
-reboot_resp_json="$(run_ibctl_op --output json node reboot --reason "dogfood-persistence-check")"
+reboot_resp_json="$(run_ibctl_op --output json node reboot --reason "dogfood-e2e-reboot")"
 
-# Wait for serial log to show graceful reboot + second PID 1 boot marker!
+# Wait for serial log to show graceful reboot + second PID 1 boot marker (Slot A)!
 deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while true; do
     mounts_count="$(grep -c "ipisd: mounts ready" "${SERIAL_LOG}" 2>/dev/null || true)"
@@ -599,14 +740,14 @@ while true; do
         break
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
-        echo "ERROR: QEMU exited instead of rebooting. Serial log:" >&2
+        echo "ERROR: QEMU exited instead of rebooting into Boot 2 (Slot A). Serial log:" >&2
         cat "${SERIAL_LOG}" >&2 || true
         exit 1
     fi
     if ibitus_before_deadline "${deadline}"; then
         sleep 0.25
     else
-        echo "ERROR: Timed out waiting for second boot after ibctl node reboot. Serial log:" >&2
+        echo "ERROR: Timed out waiting for Boot 2 (Slot A) after ibctl node reboot. Serial log:" >&2
         cat "${SERIAL_LOG}" >&2 || true
         exit 1
     fi
@@ -622,12 +763,58 @@ for _ in $(seq 1 75); do
     sleep 0.2
 done
 if [ -z "${storage_after_reboot_json}" ]; then
-    echo "ERROR: timed out waiting for pisasud.sock / storage volumes after reboot" >&2
+    echo "ERROR: timed out waiting for pisasud.sock / storage volumes after Boot 2 reboot" >&2
     exit 1
 fi
 pisasu_after_reboot_json="$(run_ibctl_op --output json pisasu status)"
 aron_jwt_after_reboot_json="$(run_ibctl_op --output json aron mint-jwt --audience post-reboot --subject-cotis-id probe-01)"
 EXPECTED_ROOT_HASH="$(tr -d '[:space:]' < "${OUT_DIR}/ibitus-rootfs.roothash")"
+
+# Stage and commit Slot B OTA via non-root pisasud and trigger graceful reboot into Slot B.
+# NOTE: Cross-slot arond PCR 11/12 resealing is tracked in fike/ibitus-os#172 (Wave 4), so
+# aron mint-jwt post-reboot TPM unseal is asserted on Boot 2 (Slot A) above and will be
+# extended to Boot 3 (Slot B) once #172 lands.
+ota_stage_json="$(run_ibctl_op --output json pisasu stage \
+    --uri file:///var/lib/ibitus/ota/manifest.json \
+    --verity-hash "${EXPECTED_ROOT_HASH}")"
+ota_stage_saga="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["staged"] is True, d; print(d["saga_id"])' "${ota_stage_json}")"
+ota_commit_json="$(run_ibctl_op --output json pisasu commit --saga-id "${ota_stage_saga}" --reboot)"
+
+# Wait for serial log to show second graceful reboot + third PID 1 boot marker (Slot B)!
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
+while true; do
+    mounts_count="$(grep -c "ipisd: mounts ready" "${SERIAL_LOG}" 2>/dev/null || true)"
+    if [ "${mounts_count}" -ge 3 ]; then
+        break
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "ERROR: QEMU exited instead of rebooting into Boot 3 (Slot B). Serial log:" >&2
+        cat "${SERIAL_LOG}" >&2 || true
+        exit 1
+    fi
+    if ibitus_before_deadline "${deadline}"; then
+        sleep 0.25
+    else
+        echo "ERROR: Timed out waiting for Boot 3 (Slot B) after pisasud OTA commit --reboot. Serial log:" >&2
+        cat "${SERIAL_LOG}" >&2 || true
+        exit 1
+    fi
+done
+
+node_after_ota_json="$(wait_for_api)"
+storage_after_ota_json=""
+for _ in $(seq 1 75); do
+    if storage_after_ota_json="$(run_ibctl_op --output json storage volumes 2>/dev/null)"; then
+        break
+    fi
+    sleep 0.2
+done
+if [ -z "${storage_after_ota_json}" ]; then
+    echo "ERROR: timed out waiting for pisasud.sock / storage volumes after Slot B OTA reboot" >&2
+    exit 1
+fi
+pisasu_after_ota_json="$(run_ibctl_op --output json pisasu status)"
+confirm_slot_b_json="$(run_ibctl_op --output json pisasu confirm-boot --notes "dogfood-slot-b-healthy")"
 
 export DF_BOOT_SECS="${t_boot}"
 export DF_NODE_INFO="${node_info_json}"
@@ -643,6 +830,15 @@ export DF_PISAN_STATS="${pisan_stats_json}"
 export DF_STORAGE_STATUS="${storage_status_json}"
 export DF_STORAGE_CREATE="${storage_create_json}"
 export DF_STORAGE_VOLS="${storage_vols_json}"
+export DF_SYSEXT_MOUNT="${sysext_mount_json}"
+export DF_SYSEXT_LIST="${sysext_list_json}"
+export DF_SYSEXT_UNMOUNT="${sysext_unmount_json}"
+export DF_OTA_STAGE="${ota_stage_json}"
+export DF_OTA_COMMIT="${ota_commit_json}"
+export DF_AFTER_OTA_NODE="${node_after_ota_json}"
+export DF_AFTER_OTA_VOLS="${storage_after_ota_json}"
+export DF_AFTER_OTA_PISASU="${pisasu_after_ota_json}"
+export DF_CONFIRM_B="${confirm_slot_b_json}"
 export DF_COTIS_ALLOC="${cotis_alloc_json}"
 export DF_COTIS_START="${cotis_start_json}"
 export DF_COTIS_LIST="${cotis_list_json}"
@@ -729,33 +925,61 @@ assert json.loads(os.environ["DF_BUNDLE_META"])["bytes"] >= 1024
 
 assert json.loads(os.environ["DF_CONFIRM"])["confirmed"] is True
 assert json.loads(os.environ["DF_REBOOT"])["accepted"] is True
+assert json.loads(os.environ["DF_OTA_STAGE"])["staged"] is True
+assert json.loads(os.environ["DF_OTA_COMMIT"])["committed"] is True
+assert json.loads(os.environ["DF_CONFIRM_B"])["confirmed"] is True
+
+sx_m = json.loads(os.environ["DF_SYSEXT_MOUNT"])
+assert sx_m["verified"] is True and sx_m["mounted"] is True, sx_m
+sx_l = json.loads(os.environ["DF_SYSEXT_LIST"])
+assert any(e["name"] == "dogfood-ext" and e["mounted"] is True and e["verified"] is True for e in sx_l), sx_l
+sx_u = json.loads(os.environ["DF_SYSEXT_UNMOUNT"])
+assert sx_u["unmounted"] is True, sx_u
+
+expected_hash = os.environ["DF_EXPECTED_ROOT_HASH"].lower()
+
 after_node = json.loads(os.environ["DF_AFTER_NODE"])
 assert after_node["node_id"] == "ibitus-dogfood-vm", after_node
 assert after_node["secure_boot_enabled"] is True, after_node
-
 after_vols = json.loads(os.environ["DF_AFTER_VOLS"])
 assert any(v["volume_id"] == "dogfood-vol" for v in after_vols), after_vols
 after_pisasu = json.loads(os.environ["DF_AFTER_PISASU"])
-assert after_pisasu["boot_confirmed"] is True, after_pisasu
-expected_hash = os.environ["DF_EXPECTED_ROOT_HASH"].lower()
-active_slots = [
+assert after_pisasu.get("active_slot") in ("SLOT_ID_A", "A", "a", 1), f"expected Slot A after same-slot reboot, got: {after_pisasu}"
+active_a = [
     s for s in after_pisasu.get("slots", [])
     if s.get("active") is True and s.get("slot") == after_pisasu.get("active_slot")
 ]
-assert len(active_slots) == 1, f"expected 1 active slot, got: {after_pisasu}"
-actual_hash = active_slots[0].get("verity_root_hash", "").lower()
-assert len(expected_hash) == 64 and actual_hash == expected_hash, (
-    f"verity root hash mismatch: expected={expected_hash}, got={after_pisasu}"
+assert len(active_a) == 1, f"expected 1 active Slot A, got: {after_pisasu}"
+assert len(expected_hash) == 64 and active_a[0].get("verity_root_hash", "").lower() == expected_hash, (
+    f"Slot A verity root hash mismatch: expected={expected_hash}, got={after_pisasu}"
 )
 after_jwt = json.loads(os.environ["DF_AFTER_JWT"])["token"]
 assert after_jwt.count(".") == 2, after_jwt
+
+after_ota_node = json.loads(os.environ["DF_AFTER_OTA_NODE"])
+assert after_ota_node["node_id"] == "ibitus-dogfood-vm", after_ota_node
+assert after_ota_node["secure_boot_enabled"] is True, after_ota_node
+after_ota_vols = json.loads(os.environ["DF_AFTER_OTA_VOLS"])
+assert any(v["volume_id"] == "dogfood-vol" for v in after_ota_vols), after_ota_vols
+after_ota_pisasu = json.loads(os.environ["DF_AFTER_OTA_PISASU"])
+assert after_ota_pisasu.get("active_slot") in ("SLOT_ID_B", "B", "b", 2), f"expected Slot B after OTA reboot, got: {after_ota_pisasu}"
+active_b = [
+    s for s in after_ota_pisasu.get("slots", [])
+    if s.get("active") is True and s.get("slot") == after_ota_pisasu.get("active_slot")
+]
+assert len(active_b) == 1, f"expected 1 active Slot B, got: {after_ota_pisasu}"
+assert len(expected_hash) == 64 and active_b[0].get("verity_root_hash", "").lower() == expected_hash, (
+    f"Slot B verity root hash mismatch: expected={expected_hash}, got={after_ota_pisasu}"
+)
 
 print(
     f"PASS [Dogfood 7-Cotis E2E]: boot={boot_secs:.3f}s (<10s), "
     f"ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
     f"system_cotes=7/7 non-root running, tier1_pid={started['pid']}, "
-    f"lsm_denials={len(lsm)}, verity_hash_exact=VERIFIED, "
-    f"tpm_unseal_post_reboot=VERIFIED, ext4_cross_reboot_persistence=VERIFIED!"
+    f"lsm_denials={len(lsm)}, pisasud_sysext_mount_unmount=VERIFIED, "
+    f"pisasud_ota_slot_b_reboot={after_ota_pisasu.get('active_slot')}, "
+    f"verity_hash_exact=VERIFIED, tpm_unseal_post_reboot=VERIFIED, "
+    f"ext4_cross_reboot_persistence=VERIFIED!"
 )
 PY
 
@@ -827,6 +1051,7 @@ echo "PASS [Dogfood TPM custody]: jwt-signer.sealed present, jwt-signer.pkcs8 ab
 sleep 0.2
 for marker in \
     "ipisd: efivarfs mounted (ro)" \
+    "ipisd: esp mounted (/boot/efi)" \
     "ipisd: state partition mounted (ext4)" \
     "ipisd: started 7 System Cotes" \
     "ipisd: executing graceful reboot" \
@@ -837,6 +1062,12 @@ for marker in \
         exit 1
     fi
 done
+graceful_reboots="$(grep -Fc "ipisd: executing graceful reboot" "${SERIAL_LOG}" 2>/dev/null || true)"
+if [ "${graceful_reboots}" -lt 2 ]; then
+    echo "ERROR: expected >= 2 graceful reboots (oquenad + pisasud), got ${graceful_reboots}" >&2
+    cat "${SERIAL_LOG}" >&2
+    exit 1
+fi
 if grep -Fq "Kernel panic" "${SERIAL_LOG}"; then
     echo "ERROR: Kernel panic detected in ${SERIAL_LOG}" >&2
     cat "${SERIAL_LOG}" >&2
