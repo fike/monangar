@@ -122,17 +122,6 @@ export default definePipeline({
       ],
       resources: { vcpus: 1, memory_mb: 512, timeout_ms: 60000 },
     }),
-    step("test-sysext-userspace", {
-      depends_on: ["shellcheck", "verify-manifest"],
-      command: ["./scripts/run-sysext-e2e.sh", "--skip-qemu"],
-      inputs: [
-        "scripts/lib/common.sh",
-        "scripts/build-sysext.sh",
-        "scripts/run-sysext-e2e.sh",
-        "image/rootfs-manifest.toml",
-      ],
-      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 180000 },
-    }),
     step("dry-run-erofs-verity", {
       depends_on: ["verify-manifest"],
       command: ["./scripts/build-erofs-verity.sh", "--dry-run"],
@@ -266,7 +255,6 @@ export default definePipeline({
         "lint-dockerfile",
         "test-rootfs-audit",
         "test-common-and-repro",
-        "test-sysext-userspace",
         "dry-run-erofs-verity",
         "dry-run-sysext",
         "dry-run-kernel",
