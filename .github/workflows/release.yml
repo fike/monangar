@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to verify and attest (e.g. v0.2.0)"
+        description: "Existing release tag to verify and attest (e.g. v0.3.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
+      ibitus_os_ref:
+        description: "Optional fike/ibitus-os ref (defaults to matching release tag)"
+        required: false
+        default: ""
 
 concurrency:
   group: release-${{ inputs.tag || github.ref }}
@@ -20,15 +24,25 @@ permissions: {}
 
 jobs:
   build:
-    name: Verify & Package Monangar Image Factory
+    name: Verify & Package Monangar Release Images
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
-      - name: Checkout repository
+      - name: Checkout monangar
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
+          path: monangar
+          persist-credentials: false
+
+      - name: Checkout ibitus-os
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fike/ibitus-os
+          ref: ${{ inputs.ibitus_os_ref || inputs.tag || github.ref_name }}
+          path: ibitus-os
           persist-credentials: false
 
       - name: Install Uirapia v0.3.0 (SHA-256 verified)
@@ -47,27 +61,117 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Run strict verification and release readiness gates
+        working-directory: monangar
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           ./scripts/verify.sh --strict
           ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
 
-      - name: Package deterministic image factory archive & CycloneDX 1.6 SBOM
+      - name: Cache kernel, ntpd-rs, and Cargo artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            monangar/cache
+            ibitus-os/target
+            .cargo-cache
+          key: release-${{ runner.os }}-${{ hashFiles('monangar/kernel/**', 'monangar/image/ntpd-rs.sha256', 'monangar/toolchain/Dockerfile', 'ibitus-os/Cargo.lock') }}
+          restore-keys: |
+            release-${{ runner.os }}-
+
+      - name: Build reproducible monangar toolchain container
+        run: |
+          docker build -t monangar-toolchain:release monangar/toolchain
+
+      - name: Materialize optional signing secrets
+        env:
+          IBITUS_UEFI_KEY_PEM: ${{ secrets.IBITUS_UEFI_KEY_PEM }}
+          IBITUS_UEFI_CERT_PEM: ${{ secrets.IBITUS_UEFI_CERT_PEM }}
+          IBITUS_PCR_POLICY_KEY_DER_B64: ${{ secrets.IBITUS_PCR_POLICY_KEY_DER_B64 }}
+        run: |
+          key_dir="${RUNNER_TEMP}/release-keys"
+          mkdir -p "$key_dir"
+          chmod 700 "$key_dir"
+          if [ -n "${IBITUS_UEFI_KEY_PEM}" ] && [ -n "${IBITUS_UEFI_CERT_PEM}" ]; then
+            printf '%s\n' "${IBITUS_UEFI_KEY_PEM}" > "${key_dir}/uefi.key"
+            printf '%s\n' "${IBITUS_UEFI_CERT_PEM}" > "${key_dir}/uefi.crt"
+            chmod 600 "${key_dir}/uefi.key" "${key_dir}/uefi.crt"
+          fi
+          if [ -n "${IBITUS_PCR_POLICY_KEY_DER_B64}" ]; then
+            printf '%s' "${IBITUS_PCR_POLICY_KEY_DER_B64}" | base64 -d > "${key_dir}/pcr-policy.pk8.der"
+            chmod 600 "${key_dir}/pcr-policy.pk8.der"
+          fi
+
+      - name: Package deterministic factory archive, UKI/disk/ISO assets & CycloneDX 1.6 SBOM
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          uirapia advisories sync .
-          ./scripts/package-release.sh --tag "$RELEASE_TAG" --out dist --offline
-          ls -lh dist/
+          mkdir -p "${PWD}/.cargo-cache"
+          docker_args=(
+            --rm
+            --user "$(id -u):$(id -g)"
+            -v "${PWD}:/workspace"
+            -v "${RUNNER_TEMP}/bin/uirapia:/usr/local/bin/uirapia:ro"
+            -e CARGO_HOME=/workspace/.cargo-cache
+            -e HOME=/tmp/home
+            -e IBITUS_OS_DIR=/workspace/ibitus-os
+            -e RELEASE_TAG="$RELEASE_TAG"
+            -w /workspace/monangar
+          )
+          key_dir="${RUNNER_TEMP}/release-keys"
+          if [ -d "$key_dir" ]; then
+            docker_args+=(-v "${key_dir}:/run/release-keys:ro")
+            if [ -f "${key_dir}/uefi.key" ] && [ -f "${key_dir}/uefi.crt" ]; then
+              docker_args+=(
+                -e IBITUS_UEFI_KEY=/run/release-keys/uefi.key
+                -e IBITUS_UEFI_CERT=/run/release-keys/uefi.crt
+              )
+            fi
+            if [ -f "${key_dir}/pcr-policy.pk8.der" ]; then
+              docker_args+=(-e IBITUS_PCR_POLICY_KEY_DER=/run/release-keys/pcr-policy.pk8.der)
+            fi
+          fi
+          docker run "${docker_args[@]}" monangar-toolchain:release \
+            bash -euo pipefail -c '
+              mkdir -p "${HOME}"
+              ./scripts/package-release.sh --tag "$RELEASE_TAG" --out dist
+            '
+          cd monangar/dist
+          expected=(
+            "monangar-${RELEASE_TAG}-factory.tar.gz"
+            "monangar-${RELEASE_TAG}.cdx.json"
+            "monangar-${RELEASE_TAG}-rootfs.erofs"
+            "monangar-${RELEASE_TAG}-rootfs.verity"
+            "monangar-${RELEASE_TAG}-rootfs.verity.env"
+            "monangar-${RELEASE_TAG}-slot-a.efi"
+            "monangar-${RELEASE_TAG}-slot-b.efi"
+            "monangar-${RELEASE_TAG}-disk-x86_64.img.zst"
+            "monangar-${RELEASE_TAG}-installer-x86_64.efi"
+            "monangar-${RELEASE_TAG}-installer-x86_64.iso"
+            "monangar-${RELEASE_TAG}-installer-x86_64.ipxe"
+            "monangar-${RELEASE_TAG}-pcr-policy.json"
+            "monangar-${RELEASE_TAG}-uefi-signing.crt"
+          )
+          for asset in "${expected[@]}"; do
+            if [ ! -s "$asset" ]; then
+              echo "ERROR: expected release asset missing or empty: $asset" >&2
+              exit 1
+            fi
+          done
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
 
-      - name: Upload image factory release archive
+      - name: Scrub temporary signing secrets
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/release-keys"
+
+      - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: monangar-release-factory
+          name: monangar-release-assets
           path: |
-            dist/*.tar.gz
-            dist/*.cdx.json
+            monangar/dist/monangar-*
           if-no-files-found: error
 
   publish:
@@ -91,11 +195,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Compute SHA256SUMS
+      - name: Compute and verify SHA256SUMS
         shell: bash
         run: |
           cd artifacts
           LC_ALL=C sha256sum monangar-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest SLSA build provenance
@@ -106,7 +211,7 @@ jobs:
       - name: Install Sigstore Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Sign SHA256SUMS and upload to GitHub Release
+      - name: Sign, self-verify & upload to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -166,6 +271,16 @@ jobs:
             echo "ERROR: missing non-empty SHA256SUMS.txt.sigstore.json signature bundle" >&2
             exit 1
           fi
+
+          # Self-verify keyless Fulcio/OIDC signature and SLSA Build Provenance before upload.
+          cosign verify-blob \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            SHA256SUMS.txt
+          for asset in monangar-*; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY"
+          done
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" monangar-* SHA256SUMS.txt SHA256SUMS.txt.sigstore.json --clobber

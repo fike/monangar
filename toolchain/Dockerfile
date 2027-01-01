@@ -18,6 +18,7 @@ RUN apt-get update \
         build-essential=12.12ubuntu2.26.04.2 \
         ca-certificates=20261130ubuntu0.26.04.1 \
         cmake=4.2.3-2ubuntu2 \
+        cosign=2.6.2-1 \
         cryptsetup-bin=2:2.8.4-1ubuntu4 \
         curl=8.18.0-1ubuntu2.9 \
         dosfstools=4.2-1.2build1 \

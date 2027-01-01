@@ -28,6 +28,8 @@ SLOT_B_UKI=""
 UEFI_KEY=""
 UEFI_CERT=""
 EXTRA_CMDLINE=""
+OS_VERSION="0.3.0"
+EFI_NAME="ibitus-installer.efi"
 OUT_DIR="${REPO_ROOT}/out/installer"
 EFI_STUB="${IBITUS_EFI_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-bootx64.efi}"
@@ -38,10 +40,10 @@ Usage: $(basename "$0") [--dry-run] --kernel PATH --installer-bin PATH --partpro
            --erofs PATH --verity PATH --verity-env PATH --state-ext4 PATH --pcr-policy PATH \\
            --slot-a-uki PATH --slot-b-uki PATH --uefi-key PATH --uefi-cert PATH \\
            [--day0-seed PATH] [--luks-iterations N] [--extra-cmdline STR] \\
-           [--out-dir DIR] [--source-date-epoch SECS]
+           [--os-version X.Y.Z] [--efi-name NAME] [--out-dir DIR] [--source-date-epoch SECS]
 
 Produces deterministic UEFI-bootable ibitus-installer.iso (ECMA-119 + El Torito EFI,
-no xorriso required), signed ibitus-installer.efi UKI, ibitus-installer.ipxe, and SHA256SUMS.
+no xorriso required), signed installer UKI (default ibitus-installer.efi), ibitus-installer.ipxe, and SHA256SUMS.
 EOF
 }
 
@@ -78,6 +80,8 @@ while [ "$#" -gt 0 ]; do
             EXTRA_CMDLINE="$2"
             shift 2
             ;;
+        --os-version) require_arg "$@"; OS_VERSION="$2"; shift 2 ;;
+        --efi-name) require_arg "$@"; EFI_NAME="$2"; shift 2 ;;
         --out-dir) require_arg "$@"; OUT_DIR="$2"; shift 2 ;;
         --source-date-epoch) require_arg "$@"; SOURCE_DATE_EPOCH="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -86,6 +90,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}" --allow-tmp; then
+    exit 2
+fi
+if ! ibitus_validate_semver_version "--os-version" "${OS_VERSION}" '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+    exit 2
+fi
+if ! [[ "${EFI_NAME}" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "${EFI_NAME}" == *..* ]]; then
+    echo "ERROR: invalid --efi-name '${EFI_NAME}' (expected safe filename matching ^[A-Za-z0-9._-]+$)" >&2
     exit 2
 fi
 if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
@@ -98,9 +109,9 @@ if ! [[ "${LUKS_ITERATIONS}" =~ ^[0-9]+$ ]] || [ "${LUKS_ITERATIONS}" -lt 1000 ]
 fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] Would pack deterministic target esp.fat (64 MiB FAT32) + install-manifest.json"
+    echo "[dry-run] Would pack deterministic target esp.fat (64 MiB FAT32) + install-manifest.json (os-version=${OS_VERSION})"
     echo "[dry-run] Would build deterministic SVR4 newc cpio initrd.cpio.zst (/init=ibitus-install, ibitus-partprobe, /payload/*)"
-    echo "[dry-run] Would build & deterministically sign ${OUT_DIR}/ibitus-installer.efi via ukify + sbattach + sbverify"
+    echo "[dry-run] Would build & deterministically sign ${OUT_DIR}/${EFI_NAME} via ukify + sbattach + sbverify"
     echo "[dry-run] Would build deterministic UEFI-bootable ${OUT_DIR}/ibitus-installer.iso (pure Python ECMA-119 + El Torito EFI)"
     echo "[dry-run] Would emit ${OUT_DIR}/ibitus-installer.ipxe and ${OUT_DIR}/SHA256SUMS"
     exit 0
@@ -116,7 +127,7 @@ if [ -n "${DAY0_SEED}" ] && [ ! -f "${DAY0_SEED}" ]; then
     echo "ERROR: missing --day0-seed file '${DAY0_SEED}'" >&2
     exit 1
 fi
-for req in python3 zstd truncate mformat mmd mcopy sbsign sbattach sbverify openssl sha256sum; do
+for req in python3 zstd truncate mkfs.vfat mmd mcopy sbsign sbattach sbverify openssl sha256sum; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: missing required tool '${req}'" >&2
         exit 1
@@ -335,17 +346,26 @@ total = sum(os.path.getsize(p) for p in sys.argv[1:]) + 16 * 1024 * 1024
 print(max(64, math.ceil(total / (1024 * 1024))))
 PY
 )"
-truncate -s "${esp_mib}M" "${ESP_FAT}"
-mformat -F -N 1B17C0DE -i "${ESP_FAT}" ::
-mmd -i "${ESP_FAT}" ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/EFI/ibitus ::/loader
-mcopy -i "${ESP_FAT}" "${BOOT_SIGNED}" ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i "${ESP_FAT}" "${LOADER_CONF}" ::/loader/loader.conf
-mcopy -i "${ESP_FAT}" "${SLOT_A_UKI}" ::/EFI/Linux/ibitus-slot-a.efi
-mcopy -i "${ESP_FAT}" "${SLOT_B_UKI}" ::/EFI/Linux/ibitus-slot-b.efi
-mcopy -i "${ESP_FAT}" "${PCR_POLICY}" ::/EFI/ibitus/pcr-policy.json
+ESP_STAGE="${WORK_DIR}/esp-stage"
+mkdir -p "${ESP_STAGE}/EFI/BOOT" "${ESP_STAGE}/EFI/Linux" "${ESP_STAGE}/EFI/ibitus" "${ESP_STAGE}/loader"
+cp -f "${BOOT_SIGNED}" "${ESP_STAGE}/EFI/BOOT/BOOTX64.EFI"
+cp -f "${LOADER_CONF}" "${ESP_STAGE}/loader/loader.conf"
+cp -f "${SLOT_A_UKI}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-a.efi"
+cp -f "${SLOT_B_UKI}" "${ESP_STAGE}/EFI/Linux/ibitus-slot-b.efi"
+cp -f "${PCR_POLICY}" "${ESP_STAGE}/EFI/ibitus/pcr-policy.json"
 if [ -n "${DAY0_SEED}" ]; then
-    mcopy -i "${ESP_FAT}" "${DAY0_SEED}" ::/EFI/ibitus/day0-seed.json
+    cp -f "${DAY0_SEED}" "${ESP_STAGE}/EFI/ibitus/day0-seed.json"
 fi
+find "${ESP_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+truncate -s "${esp_mib}M" "${ESP_FAT}"
+mkfs.vfat -F 32 --invariant -i 1B17C0DE -n "IBITUSESP" "${ESP_FAT}" >/dev/null
+while IFS= read -r rel_dir; do
+    mmd -i "${ESP_FAT}" "::/${rel_dir}"
+done < <(cd "${ESP_STAGE}" && find . -mindepth 1 -type d | sed 's|^\./||' | LC_ALL=C sort)
+while IFS= read -r rel_file; do
+    mcopy -m -i "${ESP_FAT}" "${ESP_STAGE}/${rel_file}" "::/${rel_file}"
+done < <(cd "${ESP_STAGE}" && find . -mindepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
+rm -rf "${ESP_STAGE}"
 
 echo "==> Step 2/5: Staging /payload and generating install-manifest.json"
 INITRD_ROOT="${WORK_DIR}/initrd-root"
@@ -461,7 +481,7 @@ PY
 zstd -T1 -3 -q -f "${INITRD_CPIO}" -o "${INITRD_ZST}"
 rm -f "${INITRD_CPIO}"
 
-echo "==> Step 4/5: Building & deterministically signing ibitus-installer.efi UKI"
+echo "==> Step 4/5: Building & deterministically signing ${EFI_NAME} UKI"
 mkdir -p "${OUT_DIR}"
 CMDLINE_FILE="${WORK_DIR}/installer-cmdline.txt"
 FULL_CMDLINE="rdinit=/init quiet lockdown=integrity lsm=landlock,lockdown,yama,bpf oops=panic panic=10"
@@ -470,14 +490,14 @@ if [ -n "${EXTRA_CMDLINE}" ]; then
 fi
 printf '%s\n' "${FULL_CMDLINE}" > "${CMDLINE_FILE}"
 OS_REL="${WORK_DIR}/os-release"
-cat > "${OS_REL}" <<'EOF'
+cat > "${OS_REL}" <<EOF
 NAME="IbitusOS Installer"
 ID=ibitusos-installer
-VERSION_ID="0.3.0"
-PRETTY_NAME="IbitusOS Unattended Installer 0.3.0"
+VERSION_ID="${OS_VERSION}"
+PRETTY_NAME="IbitusOS Unattended Installer ${OS_VERSION}"
 EOF
 UKI_RAW="${WORK_DIR}/ibitus-installer.unsigned.efi"
-OUT_UKI="${OUT_DIR}/ibitus-installer.efi"
+OUT_UKI="${OUT_DIR}/${EFI_NAME}"
 /usr/bin/python3 /usr/bin/ukify build \
     --linux="${KERNEL}" \
     --initrd="${INITRD_ZST}" \
@@ -495,10 +515,19 @@ import math, os, sys
 print(max(64, math.ceil((os.path.getsize(sys.argv[1]) + 8 * 1024 * 1024) / (1024 * 1024))))
 PY
 )"
+EFIBOOT_STAGE="${WORK_DIR}/efiboot-stage"
+mkdir -p "${EFIBOOT_STAGE}/EFI/BOOT"
+cp -f "${OUT_UKI}" "${EFIBOOT_STAGE}/EFI/BOOT/BOOTX64.EFI"
+find "${EFIBOOT_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 truncate -s "${efi_mib}M" "${EFI_BOOT_IMG}"
-mformat -F -N 1B17E001 -i "${EFI_BOOT_IMG}" ::
-mmd -i "${EFI_BOOT_IMG}" ::/EFI ::/EFI/BOOT
-mcopy -i "${EFI_BOOT_IMG}" "${OUT_UKI}" ::/EFI/BOOT/BOOTX64.EFI
+mkfs.vfat -F 32 --invariant -i 1B17E001 -n "IBITUSINST" "${EFI_BOOT_IMG}" >/dev/null
+while IFS= read -r rel_dir; do
+    mmd -i "${EFI_BOOT_IMG}" "::/${rel_dir}"
+done < <(cd "${EFIBOOT_STAGE}" && find . -mindepth 1 -type d | sed 's|^\./||' | LC_ALL=C sort)
+while IFS= read -r rel_file; do
+    mcopy -m -i "${EFI_BOOT_IMG}" "${EFIBOOT_STAGE}/${rel_file}" "::/${rel_file}"
+done < <(cd "${EFIBOOT_STAGE}" && find . -mindepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
+rm -rf "${EFIBOOT_STAGE}"
 
 OUT_ISO="${OUT_DIR}/ibitus-installer.iso"
 python3 - "${EFI_BOOT_IMG}" "${OUT_ISO}" "${SOURCE_DATE_EPOCH}" <<'PY'
@@ -615,18 +644,18 @@ with open(out_iso_path, "wb") as iso:
 PY
 
 OUT_IPXE="${OUT_DIR}/ibitus-installer.ipxe"
-cat > "${OUT_IPXE}" <<'EOF'
+cat > "${OUT_IPXE}" <<EOF
 #!ipxe
 # SPDX-License-Identifier: Apache-2.0
 # IbitusOS unattended bare-metal installer iPXE chain script (fike/monangar#12).
-isset ${base-url} || set base-url https://boot.ibitus.internal/v0.3.0
-echo Booting IbitusOS unattended installer from ${base-url}/ibitus-installer.efi
-chain --autofree ${base-url}/ibitus-installer.efi || shell
+isset \${base-url} || set base-url https://boot.ibitus.internal/v${OS_VERSION}
+echo Booting IbitusOS unattended installer from \${base-url}/${EFI_NAME}
+chain --autofree \${base-url}/${EFI_NAME} || shell
 EOF
 
 (
     cd "${OUT_DIR}"
-    sha256sum ibitus-installer.efi ibitus-installer.iso ibitus-installer.ipxe > SHA256SUMS
+    sha256sum "${EFI_NAME}" ibitus-installer.iso ibitus-installer.ipxe > SHA256SUMS
     sha256sum -c SHA256SUMS >/dev/null
 )
-echo "PASS: built installer media in ${OUT_DIR} (ibitus-installer.{efi,iso,ipxe}, SHA256SUMS verified)"
+echo "PASS: built installer media in ${OUT_DIR} (${EFI_NAME}, ibitus-installer.{iso,ipxe}, SHA256SUMS verified)"

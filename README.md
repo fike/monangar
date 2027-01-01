@@ -25,7 +25,7 @@
 
 ### Pipeline Dependency Order
 
-`build-kernel.sh` (`--profile monolithic|signed-modules`) + `build-ntpd-rs.sh` → `build-erofs-verity.sh` → `build-uki-disk.sh` (`--day0-seed`, `--slot-b-tries`, `--luks-keyfile`) → `run-qemu-poc1.sh` (`--smbios-seed`, `--watchdog`, `--allow-reboot`). Extensions run separately via `build-sysext.sh` (**Python 3.14** `compression.zstd`, mandatory `--kernel-cert` for `.ko*`).
+`build-kernel.sh` (`--profile monolithic|signed-modules`) + `build-ntpd-rs.sh` → `build-erofs-verity.sh` → `build-uki-disk.sh` (`--day0-seed`, `--slot-b-tries`, `--luks-keyfile`, `--prod-profile`) → `build-installer-media.sh` → `build-release-images.sh` / `package-release.sh` (factory tarball + 11 reproducible UKI/disk/ISO release assets + CycloneDX 1.6 SBOM/VEX + `SHA256SUMS.txt`). Extensions run separately via `build-sysext.sh` (**Python 3.14** `compression.zstd`, mandatory `--kernel-cert` for `.ko*`).
 
 ### Online vs. Offline Script Boundary
 
@@ -53,7 +53,7 @@
 | :--- | :--- |
 | [`kernel/`](./kernel) | Hardened Linux `6.12+` LTS KSPP fragment (`linux-6.12-kspp.config`) and immutable `.cmdline` |
 | [`image/`](./image) | 8 GiB A/B GPT layout (`partitions-ab.sfdisk`), rootfs invariant manifest (`rootfs-manifest.toml`), `ntpd-rs.sha256`, and verifier |
-| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` |
+| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-installer-media.sh`, `build-release-images.sh`, `package-release.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` |
 | [`toolchain/`](./toolchain) | Non-root container `Dockerfile` (`USER ibitus`) and host dependency detector (`check-host-deps.sh`) |
 | [`benchmarks/`](./benchmarks) | Rigorous benchmark methodology and machine-readable PoC-1 Go/No-Go gates (`poc1-gate.toml`) |
 | [`docs/`](./docs/README.md) | Script & partition documentation index linking cleanly to the main Diátaxis portal |
