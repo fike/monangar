@@ -148,10 +148,13 @@ if [[ "$REPO_ID" == "monangar" ]]; then
   ./scripts/build-kernel.sh --dry-run
   ./scripts/build-ntpd-rs.sh --dry-run
   ./scripts/build-uki-disk.sh --dry-run
+  ./scripts/build-installer-media.sh --dry-run
   ./scripts/run-qemu-poc1.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-poc1-functional.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-dogfood-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-luks2-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-maintenance-e2e.sh --dry-run
+  IBITUS_OS_DIR=/nonexistent ./scripts/run-installer-e2e.sh --dry-run
   IBITUS_OS_DIR=/nonexistent ./scripts/run-v020-substrate-e2e.sh --dry-run
   ./scripts/run-sysext-e2e.sh --dry-run
   ./scripts/run-kernel-caps-e2e.sh --dry-run

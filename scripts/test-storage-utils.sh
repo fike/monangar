@@ -47,5 +47,9 @@ expect_fail "blkdiscard bad flag" "${OUT_DIR}/blkdiscard" --bogus /dev/null
 expect_fail "dm-crypt bad subcommand" "${OUT_DIR}/ibitus-dm-crypt" status
 expect_fail "dm-crypt traversal name" "${OUT_DIR}/ibitus-dm-crypt" remove --name ../bad
 expect_fail "dm-crypt unsupported cipher" "${OUT_DIR}/ibitus-dm-crypt" create --name test --uuid u1 --device /dev/null --offset-sectors 0 --length-sectors 8 --sector-size 512 --cipher aes-cbc-plain --iv-offset 0
+expect_fail "partprobe missing arg" "${OUT_DIR}/ibitus-partprobe"
+expect_fail "partprobe non-dev path" "${OUT_DIR}/ibitus-partprobe" /tmp/disk.img
+expect_fail "partprobe traversal path" "${OUT_DIR}/ibitus-partprobe" /dev/../dev/null
+expect_fail "partprobe non-block device" "${OUT_DIR}/ibitus-partprobe" /dev/null
 
 echo "PASS: all storage-utils static-pie and negative CLI checks passed."
