@@ -5,6 +5,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
 DRY_RUN=0
 FORMAT_STATE=0
@@ -12,6 +14,7 @@ STATE_SEED_DIR=""
 LUKS_KEYFILE=""
 DAY0_SEED=""
 SLOT_B_TRIES=0
+DISK_UUID_SEED="${IBITUS_DISK_UUID_SEED:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 DISK_SIZE_GIB="${IBITUS_DISK_SIZE_GIB:-8}"
 KERNEL=""
@@ -21,15 +24,15 @@ VERITY_ENV=""
 OUT_DIR="${REPO_ROOT}/out"
 UEFI_KEY=""
 UEFI_CERT=""
-EXTRA_CMDLINE="console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off"
+EXTRA_CMDLINE=""
 EFI_STUB="${IBITUS_EFI_STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 SYSTEMD_BOOT_EFI="${IBITUS_SYSTEMD_BOOT_EFI:-/usr/lib/systemd/boot/efi/systemd-bootx64.efi}"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--format-state] [--state-seed-dir DIR] [--luks-keyfile PATH] \\
-           [--day0-seed PATH] [--slot-b-tries N] --kernel PATH --erofs PATH --verity PATH \\
-           --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
+           [--day0-seed PATH] [--slot-b-tries N] [--disk-uuid-seed STR] --kernel PATH --erofs PATH \\
+           --verity PATH --verity-env PATH --uefi-key PATH --uefi-cert PATH [--out-dir DIR] \\
            [--extra-cmdline STR] [--source-date-epoch SECS]
 
 Builds deterministically signed Unified Kernel Images (Slot A and Slot B) embedding fail-closed
@@ -77,6 +80,11 @@ while [ "$#" -gt 0 ]; do
             SLOT_B_TRIES="$2"
             shift 2
             ;;
+        --disk-uuid-seed)
+            require_arg "$@"
+            DISK_UUID_SEED="$2"
+            shift 2
+            ;;
         --kernel)
             require_arg "$@"
             KERNEL="$2"
@@ -113,7 +121,11 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --extra-cmdline)
-            require_arg "$@"
+            if [ "$#" -lt 2 ]; then
+                echo "ERROR: --extra-cmdline requires an argument (empty string permitted)" >&2
+                usage >&2
+                exit 2
+            fi
             EXTRA_CMDLINE="$2"
             shift 2
             ;;
@@ -134,25 +146,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! python3 - "${OUT_DIR}" "${REPO_ROOT}" <<'PY'
-import os, sys
-
-raw, repo_root = sys.argv[1], sys.argv[2]
-if not raw or not raw.strip():
-    raise SystemExit("ERROR: --out-dir must not be empty")
-if ".." in raw.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing --out-dir containing '..': {raw}")
-if os.path.islink(raw):
-    raise SystemExit(f"ERROR: refusing symlink --out-dir: {raw}")
-real = os.path.realpath(os.path.abspath(raw))
-real_repo = os.path.realpath(repo_root)
-home = os.path.realpath(os.path.expanduser("~"))
-in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
-blocked = {"/", home, real_repo, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home, real_repo))):
-    raise SystemExit(f"ERROR: refusing unsafe canonical --out-dir '{raw}' (resolved: '{real}')")
-PY
-then
+if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}"; then
     exit 2
 fi
 
@@ -168,9 +162,27 @@ if ! [[ "${SLOT_B_TRIES}" =~ ^[0-9]+$ ]] || [ "${SLOT_B_TRIES}" -gt 10 ]; then
     echo "ERROR: --slot-b-tries must be an integer in 0..=10, got '${SLOT_B_TRIES}'" >&2
     exit 2
 fi
+if [ -n "${DISK_UUID_SEED}" ] && ! [[ "${DISK_UUID_SEED}" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
+    echo "ERROR: --disk-uuid-seed must match ^[A-Za-z0-9._:-]{1,128}$, got '${DISK_UUID_SEED}'" >&2
+    exit 2
+fi
 if [ -n "${LUKS_KEYFILE}" ] && [ -n "${STATE_SEED_DIR}" ]; then
     echo "ERROR: --luks-keyfile cannot be combined with --state-seed-dir (rootless LUKS2 header format only)" >&2
     exit 2
+fi
+if [ -n "${LUKS_KEYFILE}" ] && [ "${DRY_RUN}" -eq 0 ]; then
+    if ! LUKS_KEYFILE_ABS="$(ibitus_reject_symlink_path "--luks-keyfile" "${LUKS_KEYFILE}")"; then
+        exit 1
+    fi
+    if [ ! -f "${LUKS_KEYFILE_ABS}" ]; then
+        echo "ERROR: --luks-keyfile must be a regular non-symlink file: '${LUKS_KEYFILE}'" >&2
+        exit 1
+    fi
+    luks_key_bytes="$(stat -c '%s' "${LUKS_KEYFILE_ABS}")"
+    if [ "${luks_key_bytes}" -lt 32 ]; then
+        echo "ERROR: --luks-keyfile must contain at least 32 raw bytes of entropy, got ${luks_key_bytes} byte(s)" >&2
+        exit 1
+    fi
 fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
@@ -214,8 +226,59 @@ export SOURCE_DATE_EPOCH
 export TZ=UTC
 export LC_ALL=C
 
-PARTITIONS_FILE="${REPO_ROOT}/image/partitions-ab.sfdisk"
+PARTITIONS_TEMPLATE="${REPO_ROOT}/image/partitions-ab.sfdisk"
 CMDLINE_FILE="${REPO_ROOT}/kernel/cmdline.txt"
+
+WORK_DIR="$(mktemp -d)"
+# shellcheck disable=SC2329
+cleanup() {
+    rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+PARTITIONS_FILE="${PARTITIONS_TEMPLATE}"
+STATE_FS_UUID="66666666-7777-4888-8999-aaaaaaaaaaaa"
+if [ -n "${DISK_UUID_SEED}" ]; then
+    PARTITIONS_FILE="${WORK_DIR}/partitions.sfdisk"
+    STATE_FS_UUID="$(
+        /usr/bin/python3 - "${PARTITIONS_TEMPLATE}" "${PARTITIONS_FILE}" "${DISK_UUID_SEED}" <<'PY'
+import hashlib
+import re
+import sys
+
+template_path, out_path, seed = sys.argv[1:4]
+
+
+def derive_uuid(role: str) -> str:
+    h = bytearray(hashlib.sha256(f"ibitus-disk-uuid-v1\0{seed}\0{role}".encode("utf-8")).digest()[:16])
+    h[6] = (h[6] & 0x0F) | 0x40
+    h[8] = (h[8] & 0x3F) | 0x80
+    hx = h.hex()
+    return f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
+
+
+uuid_re = re.compile(r"\buuid=[0-9A-Fa-f-]{36}\b")
+name_re = re.compile(r'name="([^"]+)"')
+lines_out = []
+with open(template_path, "r", encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.rstrip("\n")
+        if line.startswith("label-id:"):
+            lines_out.append(f"label-id: {derive_uuid('label-id')}")
+            continue
+        m_name = name_re.search(line)
+        if m_name and uuid_re.search(line):
+            lines_out.append(uuid_re.sub(f"uuid={derive_uuid(m_name.group(1))}", line))
+            continue
+        lines_out.append(line)
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines_out) + "\n")
+
+print(derive_uuid("state-fs"))
+PY
+    )"
+fi
 
 DATA_BLOCKS=0
 NUM_SECTORS=0
@@ -313,20 +376,15 @@ PY
 
 BASE_CMDLINE="$(grep -vE '^[[:space:]]*(#|$)' "${CMDLINE_FILE}" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
 
-WORK_DIR="$(mktemp -d)"
-cleanup() {
-    rm -rf "${WORK_DIR}"
-}
-trap cleanup EXIT
-
-mkdir -p "${OUT_DIR}"
+OUT_STAGE="${WORK_DIR}/out-stage"
+mkdir -p "${OUT_STAGE}"
 OS_RELEASE_TMP="${WORK_DIR}/os-release"
-UKI_OUT_A="${OUT_DIR}/ibitus-slot-a.efi"
-UKI_OUT_B="${OUT_DIR}/ibitus-slot-b.efi"
+UKI_OUT_A="${OUT_STAGE}/ibitus-slot-a.efi"
+UKI_OUT_B="${OUT_STAGE}/ibitus-slot-b.efi"
 BOOT_SIGNED="${WORK_DIR}/systemd-bootx64.signed.efi"
 ESP_IMG="${WORK_DIR}/esp.img"
 ESP_STAGE="${WORK_DIR}/esp-stage"
-DISK_IMG="${OUT_DIR}/ibitus-disk.img"
+DISK_IMG="${OUT_STAGE}/ibitus-disk.img"
 
 cat > "${OS_RELEASE_TMP}" <<EOF
 NAME="IbitusOS"
@@ -402,10 +460,12 @@ key_info = subprocess.check_output(
     stderr=subprocess.DEVNULL,
     text=True,
 )
+is_ecdsa = False
 if "modulus:" in key_info or "RSA Private-Key" in key_info:
     sig_alg_der = der_tlv(0x30, bytes.fromhex("06092a864886f70d010101") + b"\x05\x00")
 elif "ASN1 OID:" in key_info or "NIST CURVE:" in key_info or "EC Private-Key" in key_info:
     sig_alg_der = der_tlv(0x30, bytes.fromhex("06082a8648ce3d040302"))
+    is_ecdsa = True
 else:
     raise SystemExit("ERROR: unsupported UEFI signing key algorithm (only RSA and ECDSA are supported)")
 
@@ -473,8 +533,13 @@ attr_st = der_tlv(0x30, oid_signing_time + der_tlv(0x31, time_der))
 attr_md = der_tlv(0x30, oid_msg_digest + der_tlv(0x31, der_tlv(0x04, spc_digest)))
 attrs_sorted = b"".join(sorted([attr_ct, attr_st, attr_md]))
 
+sign_cmd = ["openssl", "dgst", "-sha256"]
+if is_ecdsa:
+    # RFC 6979 deterministic nonce eliminates randomness in ECDSA PE/Authenticode signatures.
+    sign_cmd.extend(["-sigopt", "nonce-type:1"])
+sign_cmd.extend(["-sign", key_path])
 sig_bytes = subprocess.run(
-    ["openssl", "dgst", "-sha256", "-sign", key_path],
+    sign_cmd,
     input=der_tlv(0x31, attrs_sorted),
     capture_output=True,
     check=True,
@@ -517,7 +582,10 @@ build_and_verify_slot_uki() {
 
     local dm_waitfor="PARTUUID=${root_uuid},PARTUUID=${verity_uuid}"
     local dm_table="verity-root,,,ro, 0 ${NUM_SECTORS} verity 1 PARTUUID=${root_uuid} PARTUUID=${verity_uuid} 4096 4096 ${DATA_BLOCKS} ${HASH_START_BLOCK} sha256 ${ROOT_HASH} ${SALT} 1 restart_on_corruption"
-    local full_cmdline="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.waitfor=${dm_waitfor} dm-mod.create=\"${dm_table}\" root=/dev/dm-0 rootfstype=erofs rootwait ${EXTRA_CMDLINE}"
+    local full_cmdline="${BASE_CMDLINE} init=/usr/libexec/ibitus/ipisd dm-mod.waitfor=${dm_waitfor} dm-mod.create=\"${dm_table}\" root=/dev/dm-0 rootfstype=erofs rootwait"
+    if [ -n "${EXTRA_CMDLINE}" ]; then
+        full_cmdline="${full_cmdline} ${EXTRA_CMDLINE}"
+    fi
 
     rm -f "${uki_raw}" "${uki_out}"
     printf '%s\n' "${full_cmdline}" > "${cmdline_tmp}"
@@ -726,7 +794,13 @@ find "${ESP_STAGE}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 truncate -s $((ESP_SECTORS * 512)) "${ESP_IMG}"
 mkfs.vfat -F 32 --invariant -i 49424954 -n "IBITUSESP" "${ESP_IMG}" >/dev/null
-mcopy -s -m -i "${ESP_IMG}" "${ESP_STAGE}/EFI" "${ESP_STAGE}/loader" ::/
+# Create directories and copy files in deterministic LC_ALL=C sorted order.
+while IFS= read -r rel_dir; do
+    mmd -i "${ESP_IMG}" "::/${rel_dir}"
+done < <(cd "${ESP_STAGE}" && find . -mindepth 1 -type d | sed 's|^\./||' | LC_ALL=C sort)
+while IFS= read -r rel_file; do
+    mcopy -m -i "${ESP_IMG}" "${ESP_STAGE}/${rel_file}" "::/${rel_file}"
+done < <(cd "${ESP_STAGE}" && find . -mindepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
 rm -rf "${ESP_STAGE}" "${BOOT_SIGNED}"
 
 dd if="${ESP_IMG}" of="${DISK_IMG}" bs=512 seek="${ESP_START}" conv=notrunc status=none
@@ -736,10 +810,6 @@ dd if="${EROFS}" of="${DISK_IMG}" bs=512 seek="${ROOT_B_START}" conv=notrunc sta
 dd if="${VERITY}" of="${DISK_IMG}" bs=512 seek="${VERITY_B_START}" conv=notrunc status=none
 
 if [ -n "${LUKS_KEYFILE}" ]; then
-    if [ -L "${LUKS_KEYFILE}" ] || [ ! -f "${LUKS_KEYFILE}" ] || [ ! -s "${LUKS_KEYFILE}" ]; then
-        echo "ERROR: --luks-keyfile must be a non-empty regular non-symlink file: '${LUKS_KEYFILE}'" >&2
-        exit 1
-    fi
     CRYPTSETUP_BIN="${CRYPTSETUP_BIN:-$(command -v cryptsetup || echo /usr/sbin/cryptsetup)}"
     if [ ! -x "${CRYPTSETUP_BIN}" ]; then
         echo "ERROR: cryptsetup not found (${CRYPTSETUP_BIN})" >&2
@@ -756,35 +826,18 @@ if [ -n "${LUKS_KEYFILE}" ]; then
         --hash sha256 \
         --pbkdf pbkdf2 \
         --pbkdf-force-iterations 1000 \
-        --uuid 66666666-7777-4888-8999-aaaaaaaaaaaa \
+        --uuid "${STATE_FS_UUID}" \
         --label ibitus-state \
-        --key-file "${LUKS_KEYFILE}" \
+        --key-file "${LUKS_KEYFILE_ABS}" \
         "${STATE_IMG}" >/dev/null
     luks_dump="$("${CRYPTSETUP_BIN}" luksDump "${STATE_IMG}")"
     if ! grep -q "Version:.*2" <<< "${luks_dump}" \
         || ! grep -q "aes-xts-plain64" <<< "${luks_dump}" \
-        || ! grep -q "66666666-7777-4888-8999-aaaaaaaaaaaa" <<< "${luks_dump}"; then
+        || ! grep -q "${STATE_FS_UUID}" <<< "${luks_dump}"; then
         echo "ERROR: LUKS2 header verification failed after luksFormat" >&2
         exit 1
     fi
-    /usr/bin/python3 - "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}" <<'PY'
-import sys
-
-src_path, dst_path, start_sector = sys.argv[1], sys.argv[2], int(sys.argv[3])
-base_off = start_sector * 512
-chunk_size = 1024 * 1024
-zeros = b"\x00" * chunk_size
-off = 0
-with open(src_path, "rb") as src, open(dst_path, "r+b") as dst:
-    while True:
-        buf = src.read(chunk_size)
-        if not buf:
-            break
-        if (buf != zeros) if len(buf) == chunk_size else any(buf):
-            dst.seek(base_off + off)
-            dst.write(buf)
-        off += len(buf)
-PY
+    ibitus_write_sparse_partition "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}"
     echo "Formatted verified LUKS2 state header on GPT partition 6 (${STATE_BYTES} B, aes-xts-plain64 512-bit)"
 elif [ "${FORMAT_STATE}" -eq 1 ]; then
     MKFS_EXT4="${MKFS_EXT4_BIN:-$(command -v mkfs.ext4 || echo /usr/sbin/mkfs.ext4)}"
@@ -801,36 +854,24 @@ elif [ "${FORMAT_STATE}" -eq 1 ]; then
             echo "ERROR: --state-seed-dir '${STATE_SEED_DIR}' does not exist or is not a directory" >&2
             exit 1
         fi
-        cp -a "${STATE_SEED_DIR}/." "${STATE_SEED}/"
+        cp -a --no-preserve=ownership "${STATE_SEED_DIR}/." "${STATE_SEED}/"
     fi
+    chmod -R u-s,g-s,go-w "${STATE_SEED}"
     find "${STATE_SEED}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
     truncate -s "${STATE_BYTES}" "${STATE_IMG}"
     E2FSPROGS_FAKE_TIME="${SOURCE_DATE_EPOCH}" "${MKFS_EXT4}" -q -F \
-        -U 66666666-7777-4888-8999-aaaaaaaaaaaa \
-        -E hash_seed=66666666-7777-4888-8999-aaaaaaaaaaaa \
+        -U "${STATE_FS_UUID}" \
+        -E "hash_seed=${STATE_FS_UUID},root_owner=0:0" \
         -O ^orphan_file,^metadata_csum_seed \
         -L "ibitus-state" \
         -d "${STATE_SEED}" \
         "${STATE_IMG}" >/dev/null
-    /usr/bin/python3 - "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}" <<'PY'
-import sys
-
-src_path, dst_path, start_sector = sys.argv[1], sys.argv[2], int(sys.argv[3])
-base_off = start_sector * 512
-chunk_size = 1024 * 1024
-zeros = b"\x00" * chunk_size
-off = 0
-with open(src_path, "rb") as src, open(dst_path, "r+b") as dst:
-    while True:
-        buf = src.read(chunk_size)
-        if not buf:
-            break
-        if (buf != zeros) if len(buf) == chunk_size else any(buf):
-            dst.seek(base_off + off)
-            dst.write(buf)
-        off += len(buf)
-PY
+    ibitus_write_sparse_partition "${STATE_IMG}" "${DISK_IMG}" "${STATE_START}"
     echo "Formatted deterministic full-partition ext4 state on GPT partition 6 (${STATE_BYTES} B)"
 fi
 
-echo "Assembled signed systemd-boot + Slot A/B UKI + GPT A/B disk image: ${DISK_IMG}"
+mkdir -p "${OUT_DIR}"
+mv -f "${UKI_OUT_A}" "${OUT_DIR}/ibitus-slot-a.efi"
+mv -f "${UKI_OUT_B}" "${OUT_DIR}/ibitus-slot-b.efi"
+mv -f "${DISK_IMG}" "${OUT_DIR}/ibitus-disk.img"
+echo "Assembled signed systemd-boot + Slot A/B UKI + GPT A/B disk image: ${OUT_DIR}/ibitus-disk.img"

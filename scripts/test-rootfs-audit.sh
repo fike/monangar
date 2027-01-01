@@ -91,4 +91,58 @@ pids_max = 16
 EOF
 expect_audit_fail "negative: ntp-ctl supervised as daemon" "${ROOTFS}" "must not be supervised as a [[cotes]] daemon"
 
+# Negative 5: >1 MiB regular file hiding a PEM private key beyond 1.1 MiB (streaming scan)
+make_valid_rootfs "${ROOTFS}"
+python3 - "${ROOTFS}/usr/lib/ibitus/big.blob" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as fh:
+    fh.write(b"A" * (1150 * 1024))
+    pem_begin = b"-----BEGIN " + b"PRIVATE KEY-----\n"
+    pem_end = b"-----END " + b"PRIVATE KEY-----\n"
+    fh.write(b"\n" + pem_begin + b"MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8=\n" + pem_end)
+PY
+chmod 0644 "${ROOTFS}/usr/lib/ibitus/big.blob"
+expect_audit_fail "negative: PEM private key past 1 MiB" "${ROOTFS}" "PEM PRIVATE KEY material detected"
+
+# Negative 6: versioned banned interpreters and forbidden network utilities
+for bad_bin in python3.12 bash5 curl; do
+    make_valid_rootfs "${ROOTFS}"
+    mkdir -p "${ROOTFS}/usr/bin"
+    printf 'stub\n' > "${ROOTFS}/usr/bin/${bad_bin}"
+    chmod 0755 "${ROOTFS}/usr/bin/${bad_bin}"
+    expect_audit_fail "negative: banned binary ${bad_bin}" "${ROOTFS}" "banned shell/interpreter basename '${bad_bin}'"
+done
+
+# Negative 7: forbidden private key extensions (.p12, .agekey)
+for bad_ext in test.p12 test.agekey; do
+    make_valid_rootfs "${ROOTFS}"
+    printf 'secret\n' > "${ROOTFS}/usr/lib/ibitus/${bad_ext}"
+    chmod 0644 "${ROOTFS}/usr/lib/ibitus/${bad_ext}"
+    expect_audit_fail "negative: key extension ${bad_ext}" "${ROOTFS}" "forbidden private key file '${bad_ext}'"
+done
+
+# Negative 8: special file (FIFO) rejected
+make_valid_rootfs "${ROOTFS}"
+mkfifo "${ROOTFS}/usr/lib/ibitus/bad.fifo"
+chmod 0644 "${ROOTFS}/usr/lib/ibitus/bad.fifo"
+expect_audit_fail "negative: FIFO special file" "${ROOTFS}" "unsupported special file type"
+
+# Negative 9: trailing '/' symlink on --rootfs-dir and symlinked ancestor on --out-dir
+make_valid_rootfs "${ROOTFS}"
+ln -s "${ROOTFS}" "${TMP_DIR}/rootfs-link"
+expect_audit_fail "negative: symlinked --rootfs-dir with trailing /" "${TMP_DIR}/rootfs-link/" "refusing symlink component"
+
+OUT_REAL="${TMP_DIR}/out-real"
+mkdir -p "${OUT_REAL}"
+ln -s "${OUT_REAL}" "${TMP_DIR}/out-link"
+set +e
+out_sym="$("${BUILD_EROFS}" --audit-only --rootfs-dir "${ROOTFS}" --out-dir "${TMP_DIR}/out-link/sub" 2>&1)"
+rc_sym=$?
+set -e
+if [ "${rc_sym}" -eq 0 ] || ! grep -Fq "refusing symlink component" <<< "${out_sym}"; then
+    echo "FAIL [negative: symlinked ancestor --out-dir]: rc=${rc_sym}, out=${out_sym}" >&2
+    exit 1
+fi
+echo "  PASS [negative: symlinked ancestor --out-dir]: rejected (rc=${rc_sym})"
+
 echo "PASS: all rootfs pre-pack audit tests passed."

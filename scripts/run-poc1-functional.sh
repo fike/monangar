@@ -8,6 +8,8 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 
 DRY_RUN=0
@@ -291,11 +293,12 @@ chmod -R go-w "${ROOTFS_DIR}"
     --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
     --uefi-key "${UEFI_SB_KEY}" \
     --uefi-cert "${UEFI_SB_CERT}" \
+    --extra-cmdline "console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off" \
     --out-dir "${OUT_DIR}"
 
 echo "==> Step 5/6: Booting IbitusOS in QEMU/KVM + OVMF Secure Boot + swtpm TPM 2.0 (serial -> ${SERIAL_LOG})"
 rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
-t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+t0="$(ibitus_monotonic_now)"
 
 "${SCRIPT_DIR}/run-qemu-poc1.sh" \
     --reset-vars \
@@ -316,7 +319,7 @@ run_ibctl_op() {
         "$@"
 }
 
-deadline="$(python3 -c 'import sys; print(float(sys.argv[1]) + float(sys.argv[2]))' "${t0}" "${BOOT_TIMEOUT_SECS}")"
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 node_info_json=""
 while true; do
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -326,11 +329,11 @@ while true; do
     fi
 
     if node_info_json="$(run_ibctl_op --timeout-secs 1 --output json node info 2>/dev/null)"; then
-        t_boot="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
+        t_boot="$(ibitus_monotonic_elapsed "${t0}")"
         break
     fi
 
-    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
+    if ibitus_before_deadline "${deadline}"; then
         sleep 0.2
     else
         echo "ERROR: Timed out after ${BOOT_TIMEOUT_SECS}s waiting for oquenad mTLS endpoint. Serial log:" >&2
@@ -477,9 +480,9 @@ print(f"Corrupted 1 byte at offset {target_offset} (root-a start sector={root_a_
     >"${CORRUPT_SERIAL_LOG}" 2>&1 &
 CORRUPT_QEMU_PID=$!
 
-corrupt_deadline="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "${BOOT_TIMEOUT_SECS}")"
+corrupt_deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while kill -0 "${CORRUPT_QEMU_PID}" 2>/dev/null; do
-    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${corrupt_deadline}"; then
+    if ibitus_before_deadline "${corrupt_deadline}"; then
         sleep 0.2
     else
         echo "ERROR: corrupted dm-verity VM stayed alive past ${BOOT_TIMEOUT_SECS}s instead of failing closed. Serial log:" >&2

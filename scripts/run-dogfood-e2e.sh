@@ -10,6 +10,8 @@ umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 
 DRY_RUN=0
@@ -443,11 +445,12 @@ chmod -R go-w "${ROOTFS_DIR}"
     --verity-env "${OUT_DIR}/ibitus-rootfs.verity.env" \
     --uefi-key "${UEFI_SB_KEY}" \
     --uefi-cert "${UEFI_SB_CERT}" \
+    --extra-cmdline "console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off" \
     --out-dir "${OUT_DIR}"
 
 echo "==> Step 5/7: Booting 6-Cotis IbitusOS in QEMU/KVM + OVMF Secure Boot + swtpm"
 rm -rf "${TPM_STATE}" "${SERIAL_LOG}"
-t0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+t0="$(ibitus_monotonic_now)"
 
 "${SCRIPT_DIR}/run-qemu-poc1.sh" \
     --allow-reboot \
@@ -470,9 +473,8 @@ run_ibctl_op() {
 }
 
 wait_for_api() {
-    local start_ts deadline info
-    start_ts="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
-    deadline="$(python3 -c 'import sys; print(float(sys.argv[1]) + float(sys.argv[2]))' "${start_ts}" "${BOOT_TIMEOUT_SECS}")"
+    local deadline info
+    deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
     while true; do
         if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
             echo "ERROR: QEMU exited unexpectedly. Serial log:" >&2
@@ -483,7 +485,7 @@ wait_for_api() {
             echo "${info}"
             return 0
         fi
-        if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
+        if ibitus_before_deadline "${deadline}"; then
             sleep 0.2
         else
             echo "ERROR: Timed out waiting for oquenad mTLS endpoint. Serial log:" >&2
@@ -494,7 +496,7 @@ wait_for_api() {
 }
 
 node_info_json="$(wait_for_api)"
-t_boot="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
+t_boot="$(ibitus_monotonic_elapsed "${t0}")"
 
 wait_for_cotes() {
     local rows=""
@@ -590,7 +592,7 @@ confirm_boot_json="$(run_ibctl_op --output json pisasu confirm-boot --notes "dog
 reboot_resp_json="$(run_ibctl_op --output json node reboot --reason "dogfood-persistence-check")"
 
 # Wait for serial log to show graceful reboot + second PID 1 boot marker!
-deadline="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "${BOOT_TIMEOUT_SECS}")"
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while true; do
     mounts_count="$(grep -c "ipisd: mounts ready" "${SERIAL_LOG}" 2>/dev/null || true)"
     if [ "${mounts_count}" -ge 2 ]; then
@@ -601,7 +603,7 @@ while true; do
         cat "${SERIAL_LOG}" >&2 || true
         exit 1
     fi
-    if python3 -c 'import sys, time; sys.exit(0 if time.monotonic() < float(sys.argv[1]) else 1)' "${deadline}"; then
+    if ibitus_before_deadline "${deadline}"; then
         sleep 0.25
     else
         echo "ERROR: Timed out waiting for second boot after ibctl node reboot. Serial log:" >&2

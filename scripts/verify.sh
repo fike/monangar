@@ -106,7 +106,7 @@ done
 if [[ "${#sh_files[@]}" -gt 0 ]]; then
   bash -n "${sh_files[@]}"
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck "${sh_files[@]}"
+    shellcheck -x -P SCRIPTDIR "${sh_files[@]}"
   elif [[ "$STRICT" -eq 1 ]]; then
     echo "ERROR: shellcheck not found on PATH (--strict)" >&2
     exit 1
@@ -140,6 +140,7 @@ fi
 if [[ "$REPO_ID" == "monangar" ]]; then
   ./image/verify-manifest.sh
   ./scripts/test-rootfs-audit.sh
+  ./scripts/test-common-and-repro.sh
   ./scripts/build-erofs-verity.sh --dry-run
   ./scripts/build-sysext.sh --dry-run
   ./scripts/build-kernel.sh --dry-run

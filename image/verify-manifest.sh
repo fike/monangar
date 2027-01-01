@@ -11,6 +11,7 @@ CMDLINE="${REPO_ROOT}/kernel/cmdline.txt"
 SFDISK="${REPO_ROOT}/image/partitions-ab.sfdisk"
 MANIFEST="${REPO_ROOT}/image/rootfs-manifest.toml"
 PINNED_SHA="${REPO_ROOT}/kernel/linux-6.12.sha256"
+NTPD_SHA="${REPO_ROOT}/image/ntpd-rs.sha256"
 KEYRING="${REPO_ROOT}/kernel/keys/kernel-org-autosigner.gpg"
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -18,14 +19,14 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-python3 - "${KCONFIG}" "${KCONFIG_MOD}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${KEYRING}" <<'PY'
+python3 - "${KCONFIG}" "${KCONFIG_MOD}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${NTPD_SHA}" "${KEYRING}" <<'PY'
 import hashlib
 import os
 import re
 import sys
 import tomllib
 
-kconfig_path, kconfig_mod_path, cmdline_path, sfdisk_path, manifest_path, sha_path, keyring_path = sys.argv[1:8]
+kconfig_path, kconfig_mod_path, cmdline_path, sfdisk_path, manifest_path, sha_path, ntpd_sha_path, keyring_path = sys.argv[1:9]
 failures = []
 
 
@@ -44,6 +45,17 @@ else:
     ]
     if not sha_lines or not any(re.match(r"^[0-9a-f]{64}\s+linux-[0-9.]+\.tar\.xz$", ln) for ln in sha_lines):
         fail("kernel-supply-chain", f"no valid pinned SHA-256 entry in {sha_path}")
+
+if not os.path.isfile(ntpd_sha_path) or os.path.getsize(ntpd_sha_path) == 0:
+    fail("ntpd-supply-chain", f"missing or empty {ntpd_sha_path}")
+else:
+    ntpd_lines = [
+        ln.strip()
+        for ln in open(ntpd_sha_path, "r", encoding="utf-8")
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not ntpd_lines or not any(re.match(r"^[0-9a-f]{64}\s+ntpd-rs-[0-9.]+\.tar\.gz$", ln) for ln in ntpd_lines):
+        fail("ntpd-supply-chain", f"no valid pinned SHA-256 entry in {ntpd_sha_path}")
 
 EXPECTED_KERNEL_GPG_FPR = "B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
 
@@ -185,7 +197,12 @@ required_kconfig_lines = [
     "CONFIG_TCG_TPM=y",
     "CONFIG_PSTORE=y",
     "CONFIG_PSTORE_RAM=y",
-    "CONFIG_EFI_VARS_PSTORE=y",
+    "# CONFIG_EFI_VARS_PSTORE is not set",
+    "CONFIG_INIT_STACK_ALL_ZERO=y",
+    "CONFIG_BLK_DEV_LOOP=y",
+    "# CONFIG_EARLY_PRINTK_DBGP is not set",
+    "# CONFIG_COREDUMP is not set",
+    "# CONFIG_KALLSYMS_ALL is not set",
     "CONFIG_WATCHDOG=y",
     "CONFIG_WATCHDOG_CORE=y",
     "CONFIG_SOFT_WATCHDOG=y",
@@ -294,6 +311,12 @@ forbidden_enabled = [
     "CONFIG_USB_SUPPORT",
     "CONFIG_CGROUP_CPUACCT",
     "CONFIG_LEGACY_VSYSCALL_XONLY",
+    "CONFIG_EFI_VARS_PSTORE",
+    "CONFIG_EARLY_PRINTK_USB",
+    "CONFIG_EARLY_PRINTK_DBGP",
+    "CONFIG_COREDUMP",
+    "CONFIG_ELF_CORE",
+    "CONFIG_KALLSYMS_ALL",
 ]
 for sym in forbidden_enabled:
     val = kconfig_map.get(sym)
@@ -337,7 +360,6 @@ for tok in (
     "quiet",
     "lockdown=integrity",
     "lsm=landlock,lockdown,yama,bpf",
-    "sysctl.kernel.io_uring_disabled=2",
     "cgroup_no_v1=all",
     "page_alloc.shuffle=1",
     "vsyscall=none",
@@ -351,6 +373,8 @@ for tok in (
 ):
     if tok not in cmd_tokens:
         fail("cmdline-required", f"missing exact token '{tok}' in {cmdline_path}")
+if "sysctl.kernel.io_uring_disabled=2" in cmd_tokens:
+    fail("cmdline-forbidden", f"dead no-op token 'sysctl.kernel.io_uring_disabled=2' must not appear in {cmdline_path} (enforced by ipisd)")
 
 # 4. Deterministic A/B GPT partitions with fixed disk/partition UUIDs, type GUIDs, and sizes
 print(f"==> Verifying A/B GPT partition layout ({sfdisk_path})")

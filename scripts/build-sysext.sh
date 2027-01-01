@@ -8,6 +8,8 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
 DRY_RUN=0
 NAME=""
@@ -104,35 +106,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! python3 - "${OUT_DIR}" "${REPO_ROOT}" <<'PY'
-import os, sys
-
-raw, repo_root = sys.argv[1], sys.argv[2]
-if not raw or not raw.strip():
-    raise SystemExit("ERROR: --out-dir must not be empty")
-if ".." in raw.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing --out-dir containing '..': {raw}")
-
-cleaned = raw.rstrip("/") or "/"
-abs_raw = os.path.abspath(cleaned)
-probe = "/"
-for part in abs_raw.strip("/").split("/"):
-    if not part:
-        continue
-    probe = os.path.join(probe, part)
-    if os.path.islink(probe):
-        raise SystemExit(f"ERROR: refusing symlink component '{probe}' in --out-dir '{raw}'")
-
-real = os.path.realpath(abs_raw)
-real_repo = os.path.realpath(repo_root)
-home = os.path.realpath(os.path.expanduser("~"))
-in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
-blocked = {"/", home, real_repo, "/tmp", "/var/tmp", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-root_only_blocked = {"/", home, real_repo, "/tmp", "/var/tmp"}
-if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in root_only_blocked)):
-    raise SystemExit(f"ERROR: refusing unsafe canonical --out-dir '{raw}' (resolved: '{real}')")
-PY
-then
+if ! ibitus_validate_safe_dir "--out-dir" "${OUT_DIR}" "${REPO_ROOT}"; then
     exit 2
 fi
 
@@ -184,45 +158,36 @@ if [ -z "${VERSION}" ]; then
     usage >&2
     exit 2
 fi
-if ! python3 - "${SRC_DIR}" "${SIGNING_KEY}" "${KERNEL_CERT}" <<'PY'
-import os, sys
-
-
-def reject_symlinks(raw: str, label: str) -> str:
-    if ".." in raw.replace("\\", "/").split("/"):
-        raise SystemExit(f"ERROR: refusing {label} containing '..': {raw}")
-    cleaned = raw.rstrip("/") or "/"
-    abs_raw = os.path.abspath(cleaned)
-    probe = "/"
-    for part in abs_raw.strip("/").split("/"):
-        if not part:
-            continue
-        probe = os.path.join(probe, part)
-        if os.path.islink(probe):
-            raise SystemExit(f"ERROR: refusing symlink component '{probe}' in {label} '{raw}'")
-    return abs_raw
-
-
-src_dir, signing_key, kernel_cert = sys.argv[1:4]
-if not src_dir:
-    raise SystemExit("ERROR: --src-dir is required")
-abs_src = reject_symlinks(src_dir, "--src-dir")
-if not os.path.isdir(abs_src):
-    raise SystemExit(f"ERROR: --src-dir must point to an existing non-symlink directory: {src_dir}")
-
-if not signing_key:
-    raise SystemExit("ERROR: --signing-key is required")
-abs_key = reject_symlinks(signing_key, "--signing-key")
-if not os.path.isfile(abs_key) or os.path.getsize(abs_key) == 0:
-    raise SystemExit(f"ERROR: --signing-key must point to an existing non-empty regular Ed25519 PEM file: {signing_key}")
-
-if kernel_cert:
-    abs_cert = reject_symlinks(kernel_cert, "--kernel-cert")
-    if not os.path.isfile(abs_cert) or os.path.getsize(abs_cert) == 0:
-        raise SystemExit(f"ERROR: --kernel-cert must point to an existing non-empty regular X.509 file: {kernel_cert}")
-PY
-then
+if [ -z "${SRC_DIR}" ]; then
+    echo "ERROR: --src-dir is required" >&2
     exit 1
+fi
+if ! ABS_SRC="$(ibitus_reject_symlink_path "--src-dir" "${SRC_DIR}")"; then
+    exit 1
+fi
+if [ ! -d "${ABS_SRC}" ]; then
+    echo "ERROR: --src-dir must point to an existing non-symlink directory: ${SRC_DIR}" >&2
+    exit 1
+fi
+if [ -z "${SIGNING_KEY}" ]; then
+    echo "ERROR: --signing-key is required" >&2
+    exit 1
+fi
+if ! ABS_KEY="$(ibitus_reject_symlink_path "--signing-key" "${SIGNING_KEY}")"; then
+    exit 1
+fi
+if [ ! -f "${ABS_KEY}" ] || [ ! -s "${ABS_KEY}" ]; then
+    echo "ERROR: --signing-key must point to an existing non-empty regular Ed25519 PEM file: ${SIGNING_KEY}" >&2
+    exit 1
+fi
+if [ -n "${KERNEL_CERT}" ]; then
+    if ! ABS_CERT="$(ibitus_reject_symlink_path "--kernel-cert" "${KERNEL_CERT}")"; then
+        exit 1
+    fi
+    if [ ! -f "${ABS_CERT}" ] || [ ! -s "${ABS_CERT}" ]; then
+        echo "ERROR: --kernel-cert must point to an existing non-empty regular X.509 file: ${KERNEL_CERT}" >&2
+        exit 1
+    fi
 fi
 
 for req in mkfs.erofs veritysetup openssl python3 awk; do

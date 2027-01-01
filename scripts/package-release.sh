@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 REPO_ID="monangar"
 TAG="${SUMEX_RELEASE_TAG:-${RELEASE_TAG:-}}"
 OUT_DIR=""
@@ -134,33 +136,7 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
 fi
 
 validate_out_dir() {
-  python3 - "$1" "$ROOT_DIR" <<'PY'
-import os
-import sys
-
-raw_out, repo_root = sys.argv[1:3]
-if not raw_out or not raw_out.strip():
-    raise SystemExit("ERROR: --out directory must not be empty")
-if ".." in raw_out.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing --out path containing '..': {raw_out}")
-if os.path.islink(raw_out):
-    raise SystemExit(f"ERROR: refusing symlink --out target: {raw_out}")
-
-real_repo = os.path.realpath(repo_root)
-real_out = os.path.realpath(os.path.abspath(raw_out))
-home = os.path.realpath(os.path.expanduser("~"))
-tmp_roots = [os.path.realpath("/tmp")]
-if os.environ.get("TMPDIR"):
-    tmp_roots.append(os.path.realpath(os.environ["TMPDIR"]))
-
-if real_out in ("/", home, real_repo):
-    raise SystemExit(f"ERROR: refusing dangerous --out directory: {raw_out}")
-
-in_repo = real_out.startswith(real_repo + os.sep)
-in_tmp = any(real_out != t and real_out.startswith(t + os.sep) for t in tmp_roots)
-if not (in_repo or in_tmp):
-    raise SystemExit(f"ERROR: --out must resolve strictly under {real_repo}/ or /tmp/: {raw_out}")
-PY
+  ibitus_validate_safe_dir "--out" "$1" "$ROOT_DIR" --allow-tmp
 }
 
 if [[ -n "$OUT_DIR" ]]; then
@@ -229,7 +205,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R proto wit policy docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/quatiara-${TAG}.cdx.json"
@@ -241,7 +217,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R Cargo.toml Cargo.lock src LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/boasaba-${TAG}.cdx.json"
@@ -272,7 +248,7 @@ case "$REPO_ID" in
       LICENSE NOTICE README.md \
       "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx --with-vex --baseline .uirapia-baseline.json \
       --output "${OUT_ABS}/ibitus-os-${TAG}.cdx.json"
@@ -284,7 +260,7 @@ case "$REPO_ID" in
     mkdir -p "$STAGE_DIR"
     cp -R kernel image scripts toolchain benchmarks docs LICENSE NOTICE README.md "${STAGE_DIR}/"
     tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner \
-      -C "$OUT_ABS" -czf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
+      -I 'gzip -n' -C "$OUT_ABS" -cf "${OUT_ABS}/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
     rm -rf "$STAGE_DIR"
     uirapia sbom . --format cyclonedx \
       --output "${OUT_ABS}/monangar-${TAG}.cdx.json"

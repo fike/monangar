@@ -5,8 +5,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
 KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
+if ! ibitus_validate_semver_version "IBITUS_KERNEL_VERSION" "${KERNEL_VERSION}" '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+    exit 2
+fi
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 TARBALL_NAME="linux-${KERNEL_VERSION}.tar.xz"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/${TARBALL_NAME}"
@@ -74,25 +79,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if ! python3 - "${OUT_KERNEL}" "${REPO_ROOT}" <<'PY'
-import os, sys
-
-raw, repo_root = sys.argv[1], sys.argv[2]
-if not raw or not raw.strip():
-    raise SystemExit("ERROR: --out must not be empty")
-if ".." in raw.replace("\\", "/").split("/"):
-    raise SystemExit(f"ERROR: refusing --out containing '..': {raw}")
-if os.path.islink(raw):
-    raise SystemExit(f"ERROR: refusing symlink --out: {raw}")
-real = os.path.realpath(os.path.abspath(raw))
-real_repo = os.path.realpath(repo_root)
-home = os.path.realpath(os.path.expanduser("~"))
-in_repo = real_repo not in ("/", home) and real.startswith(real_repo + os.sep)
-blocked = {"/", home, real_repo, "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
-if real in blocked or (not in_repo and any(real.startswith(b + os.sep) for b in blocked if b not in ("/", home, real_repo))):
-    raise SystemExit(f"ERROR: refusing unsafe canonical --out '{raw}' (resolved: '{real}')")
-PY
-then
+if ! ibitus_validate_safe_dir "--out" "${OUT_KERNEL}" "${REPO_ROOT}"; then
     exit 2
 fi
 if [ -d "${OUT_KERNEL}" ]; then
@@ -209,7 +196,7 @@ fi
 if [ "${use_cached_sums}" -eq 0 ]; then
     echo "==> Fetching kernel.org sha256sums.asc"
     sums_dl="${WORK_DIR}/sha256sums.asc"
-    curl -fsSL "${SHA256SUMS_URL}" -o "${sums_dl}"
+    curl --proto '=https' --tlsv1.2 -fsSL "${SHA256SUMS_URL}" -o "${sums_dl}"
     if ! gpgv --keyring "${KERNEL_KEYRING}" --output "${VERIFIED_SUMS}" "${sums_dl}"; then
         echo "ERROR: PGP signature verification failed for ${SHA256SUMS_URL}" >&2
         exit 1
@@ -227,7 +214,7 @@ echo "==> Verified kernel.org PGP signature and pinned SHA-256 (${pinned_hash})"
 if [ ! -f "${TARBALL_PATH}" ] || ! printf '%s  %s\n' "${pinned_hash}" "${TARBALL_PATH}" | sha256sum -c - --status; then
     echo "==> Downloading ${KERNEL_URL}"
     tar_dl="${WORK_DIR}/${TARBALL_NAME}"
-    curl -fsSL "${KERNEL_URL}" -o "${tar_dl}"
+    curl --proto '=https' --tlsv1.2 -fsSL "${KERNEL_URL}" -o "${tar_dl}"
     mv -f "${tar_dl}" "${TARBALL_PATH}"
 fi
 
@@ -360,6 +347,12 @@ forbidden_post = [
     "CONFIG_CGROUP_NET_CLASSID",
     "CONFIG_NET_CLS_CGROUP",
     "CONFIG_CGROUP_NET_PRIO",
+    "CONFIG_EARLY_PRINTK_USB",
+    "CONFIG_EARLY_PRINTK_DBGP",
+    "CONFIG_COREDUMP",
+    "CONFIG_ELF_CORE",
+    "CONFIG_KALLSYMS_ALL",
+    "CONFIG_EFI_VARS_PSTORE",
 ]
 if profile != "signed-modules":
     forbidden_post.append("CONFIG_MODULES")
