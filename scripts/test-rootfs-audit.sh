@@ -34,7 +34,7 @@ memory_max_bytes = 67108864
 pids_max = 64
 EOF
     chmod 0644 "${dest}/usr/lib/ibitus/system-cotes.toml"
-    chmod -R go-w "${dest}"
+    chmod -R u-s,g-s,go-w "${dest}"
 }
 
 expect_audit_fail() {
