@@ -197,6 +197,12 @@ if not allow_minimal:
         raise SystemExit(1)
     for dpath in daemons:
         check_staged_binary(dpath, "system_cotes.daemons")
+    storage_bins = manifest.get("storage_utils", {}).get("binaries", [])
+    if not storage_bins:
+        print(f"ERROR: empty storage_utils.binaries in {manifest_path}", file=sys.stderr)
+        raise SystemExit(1)
+    for spath in storage_bins:
+        check_staged_binary(spath, "storage_utils.binaries")
 
 cotes_toml_path = os.path.join(rootfs, "usr/lib/ibitus/system-cotes.toml")
 if os.path.lexists(cotes_toml_path):

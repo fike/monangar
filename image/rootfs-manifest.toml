@@ -33,6 +33,16 @@ daemons = [
   "/usr/libexec/ibitus/ntp-ctl",
 ]
 
+[storage_utils]
+# Static musl storage utilities bundled into immutable rootfs (fike/ibitus-os#149).
+binaries = [
+  "/usr/sbin/cryptsetup",
+  "/usr/sbin/ibitus-dm-crypt",
+  "/usr/sbin/losetup",
+  "/usr/sbin/veritysetup",
+  "/usr/sbin/blkdiscard",
+]
+
 [policy]
 # Non-negotiable zero-shell / zero-SSH / zero-sudo host invariant.
 forbidden_paths = [
