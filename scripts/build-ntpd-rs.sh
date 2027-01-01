@@ -102,7 +102,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     exit 0
 fi
 
-for req in cargo musl-gcc curl tar sha256sum file readelf python3; do
+for req in cargo rustc musl-gcc curl tar sha256sum file readelf python3; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "ERROR: missing required tool '${req}'" >&2
         exit 1
@@ -125,6 +125,13 @@ SRC_DIR="${CACHE_DIR}/ntpd-rs-${NTPD_VERSION}"
 STAMP_FILE="${SRC_DIR}/.verified-sha256"
 CACHED_DAEMON="${CACHE_DIR}/ntp-daemon-${NTPD_VERSION}-musl"
 CACHED_CTL="${CACHE_DIR}/ntp-ctl-${NTPD_VERSION}-musl"
+RUSTC_VER="$(rustc --version)"
+NTPD_RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie --remap-path-prefix=${SRC_DIR}=/build/ntpd-rs --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
+BUILD_STAMP="$(
+    printf 'sha=%s\ntarget=%s\nrustc=%s\nrustflags=%s\n' \
+        "${EXPECTED_SHA}" "${TARGET}" "${RUSTC_VER}" "${NTPD_RUSTFLAGS}" \
+        | sha256sum | awk '{print $1}'
+)"
 
 WORK_DIR="$(mktemp -d)"
 # shellcheck disable=SC2329
@@ -135,10 +142,17 @@ trap cleanup EXIT
 
 mkdir -p "${CACHE_DIR}" "${OUT_DIR}"
 
-if [ "${FORCE}" -eq 0 ] && [ -x "${CACHED_DAEMON}" ] && [ -x "${CACHED_CTL}" ] && [ -f "${CACHED_DAEMON}.sha256" ] && [ "$(cat "${CACHED_DAEMON}.sha256")" = "${EXPECTED_SHA}" ]; then
-    echo "Using cached static musl ntpd-rs v${NTPD_VERSION} binaries (SHA-256 verified): ${CACHE_DIR}"
+if [ "${FORCE}" -eq 0 ] && [ -x "${CACHED_DAEMON}" ] && [ -x "${CACHED_CTL}" ] && [ -f "${CACHED_DAEMON}.sha256" ] && [ "$(cat "${CACHED_DAEMON}.sha256")" = "${BUILD_STAMP}" ]; then
+    echo "Using cached static musl ntpd-rs v${NTPD_VERSION} binaries (build stamp verified): ${CACHE_DIR}"
 else
+    need_fetch=0
     if [ ! -f "${TARBALL_PATH}" ] || [ "${FORCE}" -eq 1 ]; then
+        need_fetch=1
+    elif ! printf '%s  %s\n' "${EXPECTED_SHA}" "${TARBALL_PATH}" | sha256sum -c - --status; then
+        echo "[warn] Cached ${TARBALL_NAME} failed SHA-256 verification; re-fetching" >&2
+        need_fetch=1
+    fi
+    if [ "${need_fetch}" -eq 1 ]; then
         echo "==> Fetching ${TARBALL_URL}"
         curl --proto '=https' --tlsv1.2 -fsSL "${TARBALL_URL}" -o "${WORK_DIR}/${TARBALL_NAME}"
         mv -f "${WORK_DIR}/${TARBALL_NAME}" "${TARBALL_PATH}"
@@ -161,7 +175,7 @@ else
         env \
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
             CC_x86_64_unknown_linux_musl=musl-gcc \
-            RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie" \
+            RUSTFLAGS="${NTPD_RUSTFLAGS}" \
             cargo build --release --locked --target "${TARGET}" -p ntpd --bin ntp-daemon --bin ntp-ctl
     )
 
@@ -181,7 +195,7 @@ else
 
     install -m 0755 "${SRC_DIR}/target/${TARGET}/release/ntp-daemon" "${CACHED_DAEMON}"
     install -m 0755 "${SRC_DIR}/target/${TARGET}/release/ntp-ctl" "${CACHED_CTL}"
-    printf '%s\n' "${EXPECTED_SHA}" > "${CACHED_DAEMON}.sha256"
+    printf '%s\n' "${BUILD_STAMP}" > "${CACHED_DAEMON}.sha256"
 fi
 
 install -m 0755 "${CACHED_DAEMON}" "${OUT_DIR}/ntp-daemon"

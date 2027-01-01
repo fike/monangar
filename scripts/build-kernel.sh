@@ -165,15 +165,21 @@ export KBUILD_BUILD_VERSION="1"
 
 kspp_sha="$(sha256sum "${KSPP_CONFIG}" | awk '{print $1}')"
 kspp_mod_sha="none"
+mod_key_sha=""
 if [ "${PROFILE}" = "signed-modules" ]; then
     kspp_mod_sha="$(sha256sum "${KSPP_MOD_CONFIG}" | awk '{print $1}')"
+    mod_key_sha="$(sha256sum "${MODULE_KEY_PATH}" | awk '{print $1}')"
 fi
 gcc_ver="$(gcc --version | head -n 1)"
 inputs_digest="$(
-    printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\nkcflags=%s\nkcppflags=%s\nllvm=%s\nllvm_ias=%s\ncc=%s\nld=%s\n' \
-        "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" \
-        "${KCFLAGS:-}" "${KCPPFLAGS:-}" "${LLVM:-}" "${LLVM_IAS:-}" "${CC:-}" "${LD:-}" \
-        | sha256sum | awk '{print $1}'
+    {
+        printf 'version=%s\nepoch=%s\ntarball=%s\nprofile=%s\nkspp=%s\nkspp_mod=%s\ngcc=%s\nkcflags=%s\nkcppflags=%s\nllvm=%s\nllvm_ias=%s\ncc=%s\nld=%s\n' \
+            "${KERNEL_VERSION}" "${SOURCE_DATE_EPOCH}" "${pinned_hash}" "${PROFILE}" "${kspp_sha}" "${kspp_mod_sha}" "${gcc_ver}" \
+            "${KCFLAGS:-}" "${KCPPFLAGS:-}" "${LLVM:-}" "${LLVM_IAS:-}" "${CC:-}" "${LD:-}"
+        if [ -n "${mod_key_sha}" ]; then
+            printf 'module_key=%s\n' "${mod_key_sha}"
+        fi
+    } | sha256sum | awk '{print $1}'
 )"
 
 if [ "${FORCE}" -eq 0 ] && [ -s "${OUT_KERNEL}" ] && [ -s "${INPUTS_HASH_FILE}" ] && [ "$(cat "${INPUTS_HASH_FILE}")" = "${inputs_digest}" ]; then

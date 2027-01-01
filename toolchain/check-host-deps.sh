@@ -17,9 +17,12 @@ tools=(
     qemu-system-x86_64
     swtpm
     sfdisk
+    mdir
     mcopy
     mkfs.vfat
     mkfs.ext4
+    debugfs
+    cryptsetup
     openssl
     musl-gcc
     shellcheck

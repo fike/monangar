@@ -281,7 +281,7 @@ chmod -R go-w "${ROOTFS_DIR}"
 
 "${IPISD_BIN}" --manifest "${ROOTFS_DIR}/usr/lib/ibitus/system-cotes.toml" --dry-run
 
-"${SCRIPT_DIR}/build-erofs-verity.sh" --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
+"${SCRIPT_DIR}/build-erofs-verity.sh" --allow-minimal-rootfs --rootfs-dir "${ROOTFS_DIR}" --out-dir "${OUT_DIR}"
 "${SCRIPT_DIR}/build-uki-disk.sh" \
     --format-state \
     --state-seed-dir "${OUT_DIR}/poc1-state-seed" \
@@ -325,7 +325,7 @@ while true; do
         exit 1
     fi
 
-    if node_info_json="$(run_ibctl_op --output json node info 2>/dev/null)"; then
+    if node_info_json="$(run_ibctl_op --timeout-secs 1 --output json node info 2>/dev/null)"; then
         t_boot="$(python3 -c 'import sys, time; print(f"{time.monotonic() - float(sys.argv[1]):.3f}")' "${t0}")"
         break
     fi

@@ -19,12 +19,10 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 python3 - "${KCONFIG}" "${KCONFIG_MOD}" "${CMDLINE}" "${SFDISK}" "${MANIFEST}" "${PINNED_SHA}" "${KEYRING}" <<'PY'
+import hashlib
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import tomllib
 
 kconfig_path, kconfig_mod_path, cmdline_path, sfdisk_path, manifest_path, sha_path, keyring_path = sys.argv[1:8]
@@ -48,34 +46,80 @@ else:
         fail("kernel-supply-chain", f"no valid pinned SHA-256 entry in {sha_path}")
 
 EXPECTED_KERNEL_GPG_FPR = "B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
+
+
+def parse_openpgp_v4_fingerprints(blob: bytes) -> list[str]:
+    pos = 0
+    end = len(blob)
+    fprs: list[str] = []
+    while pos < end:
+        hdr = blob[pos]
+        if not (hdr & 0x80):
+            raise ValueError(f"invalid OpenPGP packet header 0x{hdr:02x} at offset {pos}")
+        pos += 1
+        if hdr & 0x40:
+            tag = hdr & 0x3F
+            if pos >= end:
+                raise ValueError("truncated OpenPGP new-format length")
+            first = blob[pos]
+            pos += 1
+            if first < 192:
+                plen = first
+            elif first < 224:
+                if pos >= end:
+                    raise ValueError("truncated OpenPGP 2-octet length")
+                plen = ((first - 192) << 8) + blob[pos] + 192
+                pos += 1
+            elif first == 255:
+                if pos + 4 > end:
+                    raise ValueError("truncated OpenPGP 5-octet length")
+                plen = int.from_bytes(blob[pos : pos + 4], "big")
+                pos += 4
+            else:
+                raise ValueError("unsupported OpenPGP partial body length")
+        else:
+            tag = (hdr >> 2) & 0x0F
+            ltype = hdr & 0x03
+            if ltype == 0:
+                if pos >= end:
+                    raise ValueError("truncated OpenPGP 1-octet length")
+                plen = blob[pos]
+                pos += 1
+            elif ltype == 1:
+                if pos + 2 > end:
+                    raise ValueError("truncated OpenPGP 2-octet length")
+                plen = int.from_bytes(blob[pos : pos + 2], "big")
+                pos += 2
+            elif ltype == 2:
+                if pos + 4 > end:
+                    raise ValueError("truncated OpenPGP 4-octet length")
+                plen = int.from_bytes(blob[pos : pos + 4], "big")
+                pos += 4
+            else:
+                plen = end - pos
+        if pos + plen > end:
+            raise ValueError(f"truncated OpenPGP packet body (need {plen} bytes at {pos})")
+        body = blob[pos : pos + plen]
+        pos += plen
+        if tag in (6, 14) and body and body[0] == 4:
+            digest = hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body).hexdigest().upper()
+            fprs.append(digest)
+    return fprs
+
+
 if not os.path.isfile(keyring_path) or os.path.getsize(keyring_path) == 0:
     fail("kernel-supply-chain", f"missing or empty kernel.org keyring at {keyring_path}")
-elif shutil.which("gpg") is None:
-    fail("kernel-supply-chain", "gpg is required to verify kernel-org-autosigner.gpg fingerprint")
 else:
-    with tempfile.TemporaryDirectory(prefix="ibitus-gpg-") as gpghome:
-        os.chmod(gpghome, 0o700)
-        res = subprocess.run(
-            ["gpg", "--homedir", gpghome, "--batch", "--show-keys", "--with-colons", keyring_path],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            fail("kernel-supply-chain", f"gpg failed reading {keyring_path}: {res.stderr.strip()}")
-        else:
-            fprs = [
-                parts[9]
-                for ln in res.stdout.splitlines()
-                if ln.startswith("fpr:")
-                for parts in [ln.split(":")]
-                if len(parts) > 9
-            ]
-            if EXPECTED_KERNEL_GPG_FPR not in fprs:
-                fail(
-                    "kernel-supply-chain",
-                    f"expected kernel.org fingerprint {EXPECTED_KERNEL_GPG_FPR}, found {fprs}",
-                )
+    try:
+        with open(keyring_path, "rb") as kf:
+            fprs = parse_openpgp_v4_fingerprints(kf.read())
+        if EXPECTED_KERNEL_GPG_FPR not in fprs:
+            fail(
+                "kernel-supply-chain",
+                f"expected kernel.org fingerprint {EXPECTED_KERNEL_GPG_FPR}, found {fprs}",
+            )
+    except (OSError, ValueError) as exc:
+        fail("kernel-supply-chain", f"failed parsing OpenPGP keyring {keyring_path}: {exc}")
 
 # 2. Strict KSPP Kconfig parsing (no substring or comment spoofing)
 print(f"==> Verifying KSPP kernel fragment ({kconfig_path})")
@@ -394,11 +438,31 @@ else:
 sys_cotes = manifest.get("system_cotes", {})
 if sys_cotes.get("pid1") != "/usr/libexec/ibitus/ipisd":
     fail("manifest-required", "system_cotes.pid1 must be /usr/libexec/ibitus/ipisd")
-if not isinstance(sys_cotes.get("daemons"), list) or not sys_cotes["daemons"]:
+daemons = sys_cotes.get("daemons")
+if not isinstance(daemons, list) or not daemons:
     fail("manifest-required", "system_cotes.daemons must be non-empty")
 else:
-    for req_daemon in ("/usr/libexec/ibitus/ntp-daemon", "/usr/libexec/ibitus/ntp-ctl"):
-        if req_daemon not in sys_cotes["daemons"]:
+    if "/usr/libexec/ibitus/asoium" in daemons:
+        fail("manifest-required", "system_cotes.daemons must not list unimplemented /usr/libexec/ibitus/asoium (deferred to v0.4.0)")
+    seen_daemons = set()
+    for d in daemons:
+        if not isinstance(d, str) or not d.startswith("/usr/libexec/ibitus/"):
+            fail("manifest-required", f"system_cotes.daemons entry '{d}' must reside under /usr/libexec/ibitus/")
+        elif d in seen_daemons:
+            fail("manifest-required", f"duplicate system_cotes.daemons entry '{d}'")
+        else:
+            seen_daemons.add(d)
+    for req_daemon in (
+        "/usr/libexec/ibitus/oquenad",
+        "/usr/libexec/ibitus/arond",
+        "/usr/libexec/ibitus/ocad",
+        "/usr/libexec/ibitus/pisand",
+        "/usr/libexec/ibitus/maiand",
+        "/usr/libexec/ibitus/pisasud",
+        "/usr/libexec/ibitus/ntp-daemon",
+        "/usr/libexec/ibitus/ntp-ctl",
+    ):
+        if req_daemon not in daemons:
             fail("manifest-required", f"system_cotes.daemons missing '{req_daemon}'")
 
 forbidden_paths = set(manifest.get("policy", {}).get("forbidden_paths", []))

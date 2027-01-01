@@ -21,6 +21,7 @@ export default definePipeline({
         ".github/agents/**/*",
         ".github/copilot-instructions.md",
         "scripts/sync-agents.sh",
+        "scripts/test-rootfs-audit.sh",
         "scripts/test-sync-agents.sh",
       ],
       resources: { vcpus: 1, memory_mb: 512, timeout_ms: 60000 },
@@ -45,6 +46,7 @@ export default definePipeline({
         "scripts/run-sysext-e2e.sh",
         "scripts/run-v020-substrate-e2e.sh",
         "scripts/sync-agents.sh",
+        "scripts/test-rootfs-audit.sh",
         "scripts/test-sync-agents.sh",
         "scripts/upload-sarif.sh",
         "scripts/verify.sh",
@@ -72,6 +74,7 @@ export default definePipeline({
         "scripts/run-sysext-e2e.sh",
         "scripts/run-v020-substrate-e2e.sh",
         "scripts/sync-agents.sh",
+        "scripts/test-rootfs-audit.sh",
         "scripts/test-sync-agents.sh",
         "scripts/upload-sarif.sh",
         "scripts/verify.sh",
@@ -87,6 +90,16 @@ export default definePipeline({
     step("verify-manifest", {
       command: ["./image/verify-manifest.sh"],
       inputs: ["kernel/*", "image/*"],
+      resources: { vcpus: 1, memory_mb: 512, timeout_ms: 30000 },
+    }),
+    step("test-rootfs-audit", {
+      depends_on: ["verify-manifest"],
+      command: ["./scripts/test-rootfs-audit.sh"],
+      inputs: [
+        "scripts/test-rootfs-audit.sh",
+        "scripts/build-erofs-verity.sh",
+        "image/rootfs-manifest.toml",
+      ],
       resources: { vcpus: 1, memory_mb: 512, timeout_ms: 30000 },
     }),
     step("dry-run-erofs-verity", {
@@ -220,6 +233,7 @@ export default definePipeline({
         "verify-agents",
         "shellcheck",
         "lint-dockerfile",
+        "test-rootfs-audit",
         "dry-run-erofs-verity",
         "dry-run-sysext",
         "dry-run-kernel",
