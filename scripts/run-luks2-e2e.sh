@@ -150,7 +150,8 @@ echo "==> Step 1/6: Ensuring kernel, ntpd-rs, static-pie daemons, storage-utils,
     CC_x86_64_unknown_linux_musl=musl-gcc \
         cargo build --release --locked --target x86_64-unknown-linux-musl \
         -p ipisd -p oquenad -p pisasud -p pisand -p arond -p ocad -p maiand
-    cargo build --release --locked -p ibctl -p ipisd --bin ibitus-cryptsetup
+    cargo build --release --locked -p ibctl
+    cargo build --release --locked -p ipisd --bin ibitus-cryptsetup
 )
 
 MUSL_DIR="${IBITUS_OS_DIR}/target/x86_64-unknown-linux-musl/release"
@@ -162,7 +163,7 @@ mkdir -p "${PKI_DIR}" "${ROOTFS_DIR}/usr/libexec/ibitus" "${ROOTFS_DIR}/usr/sbin
     "${ROOTFS_DIR}/usr/lib/ibitus/certs" "${ROOTFS_DIR}/boot/efi" \
     "${ROOTFS_DIR}/var/lib/ibitus" "${ROOTFS_DIR}/proc" "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" "${ROOTFS_DIR}/run" "${ROOTFS_DIR}/tmp" \
-    "${OUT_DIR}/state-seed-input/oquenad" "${TPM_STATE}"
+    "${OUT_DIR}/state-seed-input/oquenad" "${OUT_DIR}/state-seed-input/ota" "${TPM_STATE}"
 chmod 700 "${PKI_DIR}"
 
 echo "==> Step 2/6: Generating ephemeral mTLS PKI and staging full 7-Cotis zero-shell rootfs"
@@ -190,6 +191,11 @@ for name in server operator; do
         -CA "${PKI_DIR}/ca.pem" -CAkey "${PKI_DIR}/ca.key" -CAcreateserial \
         -extfile "${PKI_DIR}/${name}.ext" -out "${PKI_DIR}/${name}.pem" 2>/dev/null
 done
+openssl genpkey -algorithm ED25519 -out "${PKI_DIR}/ota-signer.key" 2>/dev/null
+chmod 600 "${PKI_DIR}/ota-signer.key"
+openssl ecparam -name prime256v1 -genkey -noout | \
+    openssl pkcs8 -topk8 -nocrypt -outform DER -out "${PKI_DIR}/pcr-policy.pk8.der"
+chmod 600 "${PKI_DIR}/pcr-policy.pk8.der"
 
 if [ -n "${IBITUS_UEFI_KEY:-}" ] && [ -n "${IBITUS_UEFI_CERT:-}" ]; then
     UEFI_SB_KEY="${IBITUS_UEFI_KEY}"
@@ -215,6 +221,15 @@ done
 
 install -m 0644 "${PKI_DIR}/ca.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ca.pem"
 install -m 0644 "${PKI_DIR}/server.pem" "${ROOTFS_DIR}/usr/lib/ibitus/certs/server.pem"
+python3 - "${PKI_DIR}/ota-signer.key" "${ROOTFS_DIR}/usr/lib/ibitus/certs/ota-signers.json" "luks2-ota-1" <<'PY'
+import base64, json, subprocess, sys
+key_path, out_path, key_id = sys.argv[1:4]
+der = subprocess.check_output(["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"])
+raw = der[-32:]
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"signers": {key_id: base64.b64encode(raw).decode("ascii")}}, fh)
+PY
+chmod 0644 "${ROOTFS_DIR}/usr/lib/ibitus/certs/ota-signers.json"
 chmod 0700 "${OUT_DIR}/state-seed-input/oquenad"
 install -m 0600 "${PKI_DIR}/server.key" "${OUT_DIR}/state-seed-input/oquenad/server.key"
 
@@ -280,7 +295,7 @@ ready_path = "/run/ibitus/arond/arond.sock"
 [[cotes]]
 name = "pisasud"
 exec_path = "/usr/libexec/ibitus/pisasud"
-args = ["--uds", "/run/ibitus/pisasud/pisasud.sock", "--socket-mode", "0660", "--allowed-peer-uid", "1001", "--allowed-peer-cgroup", "/system/oquenad", "--state-dir", "/var/lib/ibitus", "--os-version", "0.3.0", "--verity-root-hash", "auto", "--power-request-path", "/run/ibitus/power-pisasud/power.request", "--esp-linux-dir", "/boot/efi/EFI/Linux"]
+args = ["--uds", "/run/ibitus/pisasud/pisasud.sock", "--socket-mode", "0660", "--allowed-peer-uid", "1001", "--allowed-peer-cgroup", "/system/oquenad", "--state-dir", "/var/lib/ibitus", "--os-version", "0.3.0", "--verity-root-hash", "auto", "--power-request-path", "/run/ibitus/power-pisasud/power.request", "--ota-trust-anchors", "/usr/lib/ibitus/certs/ota-signers.json", "--ota-file-root", "/var/lib/ibitus/ota", "--esp-linux-dir", "/boot/efi/EFI/Linux"]
 memory_max_bytes = 67108864
 pids_max = 64
 restart_on_failure = true
@@ -345,6 +360,76 @@ chmod -R go-w "${ROOTFS_DIR}"
     --extra-cmdline "console=ttyS0,115200n8 ip=10.0.2.15::10.0.2.2:255.255.255.0:ibitus-poc1:eth0:off" \
     --out-dir "${OUT_DIR}"
 
+EXPECTED_ROOT_HASH="$(tr -d '[:space:]' < "${OUT_DIR}/ibitus-rootfs.roothash")"
+"${HOST_CRYPTSETUP}" sign-pcr-policy \
+    --key-pkcs8-der "${PKI_DIR}/pcr-policy.pk8.der" \
+    --key-id luks2-pcr-1 \
+    --uki "slot-a=${OUT_DIR}/ibitus-slot-a.efi" \
+    --out "${OUT_DIR}/pcr-policy-slot-a.json"
+"${HOST_CRYPTSETUP}" sign-pcr-policy \
+    --key-pkcs8-der "${PKI_DIR}/pcr-policy.pk8.der" \
+    --key-id luks2-pcr-1 \
+    --uki "slot-b=${OUT_DIR}/ibitus-slot-b.efi" \
+    --out "${OUT_DIR}/pcr-policy-slot-b.json" \
+    --entry-out "${OUT_DIR}/pcr-policy-entry-b.json"
+
+install -m 0644 "${OUT_DIR}/ibitus-rootfs.erofs" "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.erofs"
+install -m 0644 "${OUT_DIR}/ibitus-rootfs.verity" "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.verity"
+install -m 0644 "${OUT_DIR}/ibitus-slot-b.efi" "${OUT_DIR}/state-seed-input/ota/ibitus-slot-b.efi"
+python3 - "${PKI_DIR}/ota-signer.key" "luks2-ota-1" "${EXPECTED_ROOT_HASH}" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.erofs" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-rootfs.verity" \
+    "${OUT_DIR}/state-seed-input/ota/ibitus-slot-b.efi" \
+    "${OUT_DIR}/pcr-policy-entry-b.json" \
+    "${OUT_DIR}/state-seed-input/ota/manifest.json" <<'PY'
+import base64, hashlib, json, os, subprocess, sys, tempfile, time
+
+key_path, key_id, root_hash, erofs_p, verity_p, uki_p, pcr_entry_p, out_p = sys.argv[1:9]
+
+def sha256_file(p: str) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+with open(pcr_entry_p, "r", encoding="utf-8") as ef:
+    pcr_entry = json.load(ef)
+
+manifest = {
+    "schema_version": 1,
+    "target_version": "0.3.0-luks2-b",
+    "security_epoch": 2,
+    "expires_unix_ms": int(time.time() * 1000) + 7 * 86400 * 1000,
+    "rootfs_sha256": sha256_file(erofs_p),
+    "verity_sha256": sha256_file(verity_p),
+    "uki_sha256": sha256_file(uki_p),
+    "verity_root_hash": root_hash.lower(),
+    "rootfs_uri": "file:///var/lib/ibitus/ota/ibitus-rootfs.erofs",
+    "verity_uri": "file:///var/lib/ibitus/ota/ibitus-rootfs.verity",
+    "uki_uri": "file:///var/lib/ibitus/ota/ibitus-slot-b.efi",
+    "pcr_policy_entry": pcr_entry,
+}
+payload = b"ibitus-ota-manifest-v1\x00" + json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+with tempfile.NamedTemporaryFile(delete=False) as tf_in, tempfile.NamedTemporaryFile(delete=False) as tf_sig:
+    tf_in.write(payload)
+    in_name, sig_name = tf_in.name, tf_sig.name
+try:
+    subprocess.check_call([
+        "openssl", "pkeyutl", "-sign", "-rawin",
+        "-inkey", key_path, "-in", in_name, "-out", sig_name,
+    ])
+    with open(sig_name, "rb") as sf:
+        sig_b64 = base64.b64encode(sf.read()).decode("ascii")
+finally:
+    for fn in (in_name, sig_name):
+        if os.path.exists(fn):
+            os.remove(fn)
+with open(out_p, "w", encoding="utf-8") as fh:
+    json.dump({"key_id": key_id, "signature_b64": sig_b64, "manifest": manifest}, fh)
+PY
+chmod 0644 "${OUT_DIR}/state-seed-input/ota/manifest.json"
+
 ENDPOINT="https://127.0.0.1:${HOST_PORT}"
 run_ibctl_op() {
     "${IBCTL_BIN}" \
@@ -399,8 +484,17 @@ wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
 stop_swtpm
 echo "  measured PCRs: 7=${PCR7:0:12}.. 11=${PCR11:0:12}.. 12=${PCR12:0:12}.."
+python3 - "${OUT_DIR}/pcr-policy-slot-a.json" "${PCR11}" <<'PY'
+import hashlib, json, sys
+bundle = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+live_raw = sys.argv[2].lower()
+live_digest = hashlib.sha256(bytes.fromhex(live_raw)).hexdigest()
+expected = bundle["entries"][0]["pcr_digest_hex"].lower()
+print(f"  signed Slot A pcr_digest={expected[:12]}.. (SHA256(live PCR11)={live_digest[:12]}..)")
+assert expected == live_digest, f"PCR 11 policy digest mismatch: signed={expected} sha256(live)={live_digest}"
+PY
 
-echo "==> Step 4/6: Sealing LUKS2 passphrase to TPM PCRs [7,11,12] and encrypting GPT partition 6"
+echo "==> Step 4/6: Sealing LUKS2 passphrase as IBTPMv3 PolicyAuthorize ([7,12] pinned, [11] authorized) and encrypting GPT partition 6"
 LUKS_KEY_FILE="$(mktemp)"
 chmod 600 "${LUKS_KEY_FILE}"
 openssl rand -out "${LUKS_KEY_FILE}" 32
@@ -421,8 +515,8 @@ done
 swtpm_ioctl --unix "${TPM_STATE}/tpm-ctrl.sock" -i >/dev/null
 "${HOST_CRYPTSETUP}" seal-tpm2 \
     --swtpm-sock "${TPM_STATE}/tpm-data.sock" \
+    --pcr-policy "${OUT_DIR}/pcr-policy-slot-a.json" \
     --pcr "7=${PCR7}" \
-    --pcr "11=${PCR11}" \
     --pcr "12=${PCR12}" \
     --key-file "${LUKS_KEY_FILE}" \
     --out "${SEALED_BLOB}"
@@ -440,6 +534,7 @@ ESP_IMG="${OUT_DIR}/esp-patched.fat"
 dd if="${DISK_IMG}" of="${ESP_IMG}" bs=512 skip="${ESP_START}" count="${ESP_SECTORS}" status=none
 mmd -i "${ESP_IMG}" ::/EFI/ibitus
 mcopy -i "${ESP_IMG}" "${SEALED_BLOB}" ::/EFI/ibitus/state-luks.sealed
+mcopy -i "${ESP_IMG}" "${OUT_DIR}/pcr-policy-slot-a.json" ::/EFI/ibitus/pcr-policy.json
 dd if="${ESP_IMG}" of="${DISK_IMG}" bs=512 seek="${ESP_START}" conv=notrunc status=none
 rm -f "${ESP_IMG}"
 
@@ -507,7 +602,7 @@ print(f"  Boot 2 LUKS2 verified: uuid={st['luks_uuid']}, pcrs={st['tpm_pcr_indic
 PY
 
 run_ibctl_op --output json storage create-volume --name luks-persist-vol --size-bytes 1048576 >/dev/null
-run_ibctl_op --output json node reboot --reason "luks2-cross-reboot" >/dev/null
+run_ibctl_op --output json node reboot --reason "luks2-cross-reboot" --yes >/dev/null
 
 deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while true; do
@@ -543,6 +638,54 @@ assert any(v["volume_id"] == "luks-persist-vol" for v in vols), vols
 print("  Boot 3 cross-reboot LUKS2 persistence verified!")
 ' "${vols_after}"
 
+# Boot 4: Stage & commit Slot B OTA preserving IBTPMv3 LUKS2 unlock and arond JWT custody (#172).
+run_ibctl_op --output json pisasu confirm-boot --notes "luks2-pre-ota" >/dev/null
+luks_ota_stage="$(run_ibctl_op --output json pisasu stage \
+    --uri file:///var/lib/ibitus/ota/manifest.json \
+    --verity-hash "${EXPECTED_ROOT_HASH}")"
+luks_ota_saga="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["staged"] is True, d; print(d["saga_id"])' "${luks_ota_stage}")"
+run_ibctl_op --output json pisasu commit --saga-id "${luks_ota_saga}" --reboot --yes >/dev/null
+
+deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
+while true; do
+    luks_mounts="$(grep -c "ipisd: state partition mounted (luks2+ext4)" "${SERIAL_2}" 2>/dev/null || true)"
+    if [ "${luks_mounts}" -ge 3 ]; then
+        break
+    fi
+    if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+        echo "ERROR: QEMU exited instead of rebooting into Boot 4 (Slot B LUKS2). Serial log:" >&2
+        cat "${SERIAL_2}" >&2 || true
+        exit 1
+    fi
+    if ibitus_before_deadline "${deadline}"; then
+        sleep 0.25
+    else
+        echo "ERROR: timed out waiting for Boot 4 (Slot B LUKS2 unlock). Serial log:" >&2
+        cat "${SERIAL_2}" >&2 || true
+        exit 1
+    fi
+done
+wait_for_api "${SERIAL_2}" >/dev/null
+vols_slot_b=""
+for _ in $(seq 1 75); do
+    if vols_slot_b="$(run_ibctl_op --output json storage volumes 2>/dev/null)"; then
+        break
+    fi
+    sleep 0.2
+done
+pisasu_slot_b="$(run_ibctl_op --output json pisasu status)"
+jwt_slot_b="$(run_ibctl_op --output json aron mint-jwt --audience luks2-slot-b --subject-cotis-id probe-01)"
+python3 - "${vols_slot_b}" "${pisasu_slot_b}" "${jwt_slot_b}" <<'PY'
+import json, sys
+vols = json.loads(sys.argv[1])
+st = json.loads(sys.argv[2])
+jwt = json.loads(sys.argv[3])["token"]
+assert any(v["volume_id"] == "luks-persist-vol" for v in vols), vols
+assert st.get("active_slot") in ("SLOT_ID_B", "B", "b", 2), st
+assert jwt.count(".") == 2, jwt
+print("  Boot 4 Slot B IBTPMv3 LUKS2 unseal + persistence + aron JWT verified!")
+PY
+
 # Verify watchdog was activated BEFORE LUKS2 state mount in serial log.
 wdt_line="$(grep -n "ipisd: watchdog active" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
 luks_line="$(grep -n "ipisd: state partition mounted (luks2+ext4)" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
@@ -564,7 +707,7 @@ python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["accepted"] is 
 deadline="$(ibitus_monotonic_deadline "${BOOT_TIMEOUT_SECS}")"
 while true; do
     if grep -Fq "ipisd: executing privileged reset" "${SERIAL_2}" && \
-       { [ "$(grep -c "ipisd: mounts ready" "${SERIAL_2}" 2>/dev/null || true)" -ge 3 ] || ! kill -0 "${QEMU_PID}" 2>/dev/null; }; then
+       { [ "$(grep -c "ipisd: mounts ready" "${SERIAL_2}" 2>/dev/null || true)" -ge 4 ] || ! kill -0 "${QEMU_PID}" 2>/dev/null; }; then
         break
     fi
     if ibitus_before_deadline "${deadline}"; then
