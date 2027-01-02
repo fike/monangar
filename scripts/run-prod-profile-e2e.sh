@@ -17,6 +17,7 @@ IBITUS_OS_DIR="${IBITUS_OS_DIR:-${REPO_ROOT}/../ibitus-os}"
 DRY_RUN=0
 HOST_PORT="${IBITUS_PROD_HOST_PORT:-19843}"
 BOOT_TIMEOUT_SECS="${IBITUS_PROD_TIMEOUT:-90}"
+MAX_BOOT_SECS="${IBITUS_PROD_MAX_BOOT_SECS:-10.0}"
 KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}"
 NTS_NTP_PORT="${IBITUS_PROD_NTS_NTP_PORT:-11123}"
@@ -91,6 +92,15 @@ if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || [ "${HOST_PORT}" -lt 1 ] || [ "${HOST_P
 fi
 if ! [[ "${BOOT_TIMEOUT_SECS}" =~ ^[0-9]+$ ]] || [ "${BOOT_TIMEOUT_SECS}" -lt 1 ]; then
     echo "ERROR: --timeout must be >= 1 integer seconds, got '${BOOT_TIMEOUT_SECS}'" >&2
+    exit 2
+fi
+if ! [[ "${MAX_BOOT_SECS}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! python3 - "${MAX_BOOT_SECS}" <<'PY'
+import sys
+v = float(sys.argv[1])
+raise SystemExit(0 if 0.0 < v <= 30.0 else 1)
+PY
+then
+    echo "ERROR: IBITUS_PROD_MAX_BOOT_SECS must be in (0, 30.0], got '${MAX_BOOT_SECS}'" >&2
     exit 2
 fi
 
@@ -618,15 +628,16 @@ run_ibctl_op --output json pisasu confirm-boot --notes "prod-profile-e2e" >/dev/
 doctor_json="$(run_ibctl_op --output json doctor --profile prod)"
 health_json="$(run_ibctl_op --output json node health)"
 
-python3 - "${t_boot}" "${node_info_json}" "${health_json}" "${doctor_json}" <<'PY'
+python3 - "${t_boot}" "${node_info_json}" "${health_json}" "${doctor_json}" "${MAX_BOOT_SECS}" <<'PY'
 import json, sys
 
 t_boot = float(sys.argv[1])
 info = json.loads(sys.argv[2])
 health = json.loads(sys.argv[3])
 doc = json.loads(sys.argv[4])
+max_boot = float(sys.argv[5])
 
-assert t_boot < 10.0, f"prod boot >= 10s: {t_boot:.3f}s"
+assert t_boot < max_boot, f"prod boot >= {max_boot:g}s: {t_boot:.3f}s"
 assert info["secure_boot_enabled"] is True, info
 assert info["tpm_ready"] is True, info
 rss = health["ipisd_rss_bytes"]
@@ -637,7 +648,7 @@ for c in doc["checks"]:
     assert c["status"] == "PASS", f"check {c['name']} was {c['status']} (expected PASS): {c}"
 
 print(
-    f"PASS [prod-profile 7/7]: boot={t_boot:.3f}s (<10s), ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
+    f"PASS [prod-profile 7/7]: boot={t_boot:.3f}s (<{max_boot:g}s), ipisd_rss={rss / (1024 * 1024):.2f} MiB (<8 MiB), "
     f"secure_boot=custom-non-snakeoil, ibctl_doctor=7/7 PASS (0 WAIVED)"
 )
 PY
