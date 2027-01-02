@@ -62,7 +62,7 @@ static int ensure_loop_node(int loop_num, char *out_path, size_t out_len) {
         return -1;
     }
     struct stat st;
-    if (stat(out_path, &st) == 0) {
+    if (lstat(out_path, &st) == 0) {
         if (!S_ISBLK(st.st_mode)) {
             errno = ENOTBLK;
             return -1;

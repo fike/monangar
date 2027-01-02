@@ -17,7 +17,7 @@
 #define BLKSECDISCARD _IO(0x12, 125)
 
 static bool parse_u64(const char *raw, uint64_t *out) {
-    if (raw == NULL || *raw == '\0' || *raw == '-') {
+    if (raw == NULL || raw[0] < '0' || raw[0] > '9') {
         return false;
     }
     errno = 0;

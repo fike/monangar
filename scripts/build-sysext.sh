@@ -251,7 +251,7 @@ banned_basenames = {
     "ncat", "socat",
 }
 banned_versioned_re = re.compile(
-    r"^(python|perl|ruby|node|lua|gawk|awk|gcc|clang|php|tclsh|wish)[0-9][0-9._-]*$"
+    r"^(sh|bash|ash|dash|zsh|ksh|csh|tcsh|fish|python|perl|ruby|node|lua|gawk|awk|gcc|clang|php|tclsh|wish)[0-9][0-9._-]*$"
 )
 private_key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 private_key_exts = (".key", ".p12", ".pfx", ".agekey")

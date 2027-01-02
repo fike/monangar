@@ -66,8 +66,11 @@ static unsigned int dm_minor(uint64_t dev) {
 }
 
 static bool is_valid_id(const char *s, size_t max_len) {
+    if (s == NULL) {
+        return false;
+    }
     size_t len = strlen(s);
-    if (len == 0 || len > max_len) {
+    if (len == 0 || len > max_len || strcmp(s, ".") == 0 || strcmp(s, "..") == 0) {
         return false;
     }
     for (size_t i = 0; i < len; i++) {
@@ -81,8 +84,25 @@ static bool is_valid_id(const char *s, size_t max_len) {
     return true;
 }
 
+static bool is_safe_dev_path(const char *s) {
+    if (s == NULL || s[0] != '/') {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len < 2 || len > 256 || s[len - 1] == '/' || strstr(s, "..") != NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c >= 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_u64(const char *raw, uint64_t *out) {
-    if (raw == NULL || *raw == '\0' || *raw == '-') {
+    if (raw == NULL || raw[0] < '0' || raw[0] > '9') {
         return false;
     }
     errno = 0;
@@ -221,7 +241,7 @@ static int cmd_create(int argc, char **argv) {
 
     if (name == NULL || !is_valid_id(name, 64) ||
         uuid == NULL || !is_valid_id(uuid, 120) ||
-        device == NULL || device[0] != '/' ||
+        !is_safe_dev_path(device) ||
         cipher == NULL || strcmp(cipher, "aes-xts-plain64") != 0 ||
         length_sectors == 0 ||
         sector_size < 512 || sector_size > 4096 || (sector_size & (sector_size - 1)) != 0) {
@@ -244,7 +264,7 @@ static int cmd_create(int argc, char **argv) {
         return 1;
     }
 
-    uint8_t buf[4096];
+    _Alignas(struct dm_ioctl_abi) uint8_t buf[4096];
     struct dm_ioctl_abi *hdr = (struct dm_ioctl_abi *)buf;
     init_dm_hdr(hdr, name, uuid);
     if (ioctl(ctrl_fd, DM_DEV_CREATE, hdr) != 0) {
@@ -257,14 +277,16 @@ static int cmd_create(int argc, char **argv) {
     memset(buf, 0, sizeof(buf));
     init_dm_hdr(hdr, name, NULL);
     hdr->target_count = 1;
-    struct dm_target_spec_abi *spec = (struct dm_target_spec_abi *)(buf + sizeof(*hdr));
-    spec->sector_start = 0;
-    spec->length = length_sectors;
-    spec->next = 0;
-    snprintf(spec->target_type, sizeof(spec->target_type), "crypt");
+    struct dm_target_spec_abi spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.sector_start = 0;
+    spec.length = length_sectors;
+    spec.next = 0;
+    snprintf(spec.target_type, sizeof(spec.target_type), "crypt");
+    memcpy(buf + sizeof(*hdr), &spec, sizeof(spec));
 
-    char *params = (char *)(buf + sizeof(*hdr) + sizeof(*spec));
-    size_t max_params = sizeof(buf) - sizeof(*hdr) - sizeof(*spec);
+    char *params = (char *)(buf + sizeof(*hdr) + sizeof(spec));
+    size_t max_params = sizeof(buf) - sizeof(*hdr) - sizeof(spec);
     int pn = 0;
     if (sector_size > 512) {
         pn = snprintf(
@@ -299,7 +321,7 @@ static int cmd_create(int argc, char **argv) {
         close(ctrl_fd);
         return 1;
     }
-    hdr->data_size = (uint32_t)(sizeof(*hdr) + sizeof(*spec) + (size_t)pn + 1);
+    hdr->data_size = (uint32_t)(sizeof(*hdr) + sizeof(spec) + (size_t)pn + 1);
     int load_rc = ioctl(ctrl_fd, DM_TABLE_LOAD, hdr);
     int load_err = errno;
     wipe_bytes(params, max_params);
