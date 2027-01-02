@@ -34,16 +34,17 @@
 | **Online (downloads inputs)** | `build-kernel.sh`, `build-ntpd-rs.sh`, `package-release.sh` *(without `--offline`)* | Downloads PGP/SHA-256-pinned tarballs from `kernel.org` / upstream crates |
 | **Fully Offline** | `image/verify-manifest.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` | Zero outbound network access required |
 
-## Verified `v0.2.0` Capabilities
+## Verified Capabilities (`v0.3.0` ready on `main`, pre-tag)
 
-- **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols such as `CONFIG_MEMCG_V1`/`CONFIG_CPUSETS_V1`/`CONFIG_CGROUP_CPUACCT` unset + `cgroup_no_v1=all`), enables the `v0.3.0` Kubernetes/Cilium/CSI profile (`CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_PSI=y`, `veth`/bridge/VLAN/VXLAN/Geneve/bonding/VRF/`nftables`, NVMe multipath, VirtIO-SCSI, `XFS`; signed `.ko` modules `NVME_TCP`/`ISCSI_TCP`/`DM_THIN_PROVISIONING`/`DM_SNAPSHOT` in `--profile signed-modules`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121` (`pahole` required for BTF).
-- **Signed Static `ntpd-rs` NTS Time Sync (`scripts/build-ntpd-rs.sh`):** Verifies pinned `ntpd-rs` `v1.9.0` SHA-256 checksums (`image/ntpd-rs.sha256`) and cross-compiles static-pie `musl` `ntp-daemon` and `ntp-ctl` with Network Time Security (NTS) enabled for `arond`'s fail-closed clock gate.
-- **Rootless Zero-Shell Image Assembly (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`):** Refuses any SUID/SGID files or forbidden binaries (`/bin/sh`, `sshd`, `sudo`, `/etc/passwd`), packs deterministic `zstd` EROFS + `dm-verity`, signs `systemd-boot` and Slot A/B UKIs via `sbsign`/`sbverify`, and populates an **8 GiB** A/B GPT disk without `sudo` or loopback devices (with optional `--format-state` `ext4` or `--luks-keyfile` TPM2-ready LUKS2 on `/dev/vda6`).
-- **Measured Real-VM PoC-1 Run (`scripts/run-poc1-functional.sh`):** Boots QEMU/KVM + OVMF UEFI + `swtpm` TPM 2.0 in **`5.723 s`** (`< 10.0 s` gate) with `ipisd` at **`1.28 MiB` RSS** (`< 8.0 MiB` gate), live `dm_verity_enforced = true`, `tpm_ready = true`, crash-safe `tecus` WAL saga commit (`confirm-boot`), and Cedar default-deny verification.
-- **Measured 6-Cotis Dogfood E2E Run (`scripts/run-dogfood-e2e.sh`):** Boots the full 6-System-Cotis stack (`oquenad`, `pisasud`, `arond`, `pisand`, `ocad`, `maiand`) in **`5.475 s`** (`ipisd` at **`1.39 MiB` RSS**; idle rerun `5.555 s` / `1.38 MiB`), exercises TPM CRB + ES256 Factotum JWTs, live Netlink/WireGuard, Tier 1 `ibitus-cotis-probe` execution, persistent volumes/slots on `/dev/vda6` (`ext4`), and verified cross-reboot state preservation via `ibctl node reboot`.
-  - *Reading the boot timer:* Once disk mounts, `ipisd` starts all 6 System Cotes in **`~0.18 s`** (idle warm reboot **`~2.3 s`**). The `~5.5 s` polled harness figure includes UEFI startup plus an initial `5.0 s` client retry over QEMU's virtual port (`hostfwd`); actual cold-boot readiness measured directly from serial logs was **`5.59–5.80 s`** under light load, **`7.24 s`** under busy CI contention (where the polled timer stepped +5 s to `10.71–10.79 s`), and **`9.15 s`** during a `10.80` burst—see [`benchmarks/README.md`](./benchmarks/README.md).
-- **Measured `v0.2.0` Substrate & 3-Fail Rollback E2E (`scripts/run-v020-substrate-e2e.sh`):** Verifies static `musl` `ntpd-rs`, `i6300esb` hardware watchdog, live **`systemd-boot` 3-fail Slot B → Slot A rollback (`21.448–28.662 s`)**, rootless LUKS2 state header formatting, and ESP Day-0 seed placement (using an unsigned JSON stub checked via `mdir`; `ipisd` Ed25519 signature verification is covered by Rust unit/integration tests).
-- **Signed Read-Only `sysext` Pipeline (`scripts/build-sysext.sh`, `scripts/run-sysext-e2e.sh`):** Builds reproducible EROFS + detached `dm-verity` v1 system extensions with Ed25519 `ibitus-sysext-v1` signatures, CMS-verified `.ko`/`.ko.zst` modules, negative pre-pack rejections, and `pisasud` superblock/Merkle root parity checks.
+- **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols unset + `cgroup_no_v1=all`), enables the Kubernetes/Cilium/CSI profile (`CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_PSI=y`, `veth`/bridge/VLAN/VXLAN/Geneve/bonding/VRF/`nftables`, NVMe multipath, VirtIO-SCSI, `XFS`; signed `.ko` modules in `--profile signed-modules`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121` (`pahole` required for BTF).
+- **Hardened Static-PIE Storage Utilities (`tools/storage-utils/`, `scripts/build-storage-utils.sh`):** Compiles `veritysetup`, `ibitus-dm-crypt`, `losetup`, `blkdiscard`, and `ibitus-partprobe` as static-PIE `musl` binaries hardened against `uint64_t` overflow, DM parameter injection, symlink races, alignment UB, and `EINTR`. Audited by **CodeQL `c-cpp`** and packaged in the factory tarball (`tools/`).
+- **Signed Static `ntpd-rs` NTS Time Sync (`scripts/build-ntpd-rs.sh`):** Verifies pinned `ntpd-rs` `v1.9.0` SHA-256 checksums (`image/ntpd-rs.sha256`) and cross-compiles static-pie `musl` `ntp-daemon` (supervised as the 7th System Cotis) and `ntp-ctl` (invoked periodically by `arond`) with Network Time Security (NTS) enabled.
+- **Rootless Zero-Shell Image Assembly & Release Media (`scripts/build-erofs-verity.sh`, `scripts/build-uki-disk.sh`, `scripts/build-installer-media.sh`, `scripts/build-release-images.sh`):** Enforces full `system_cotes` binary parity (zero legacy `asoium`, zero `ibitus-cotis-probe` in production rootfs, zero SUID/SGID or shells), packs deterministic `zstd` EROFS + `dm-verity`, signs `systemd-boot` and Slot A/B UKIs with custom non-snakeoil PK/KEK/db keys (`enroll-ovmf-vars.sh`), builds unattended bare-metal installer media (`ibitus-installer.{efi,iso,ipxe}`), and emits **11 deterministic release assets** under `--require-release-keys` (2-plane signing: keyed Cosign + GitHub Actions keyless OIDC/SLSA).
+- **10/10 Live QEMU/KVM E2Es + Accelerated Soak + GitHub Actions `KVM E2E Suite`:**
+  - `run-prod-profile-e2e.sh` (bare-metal KVM, strict `< 10.0 s` default): **`boot=3.042 s`**, **`ipisd_rss=2.83 MiB`**, custom non-snakeoil Secure Boot, deferred watchdog ordering (`luks2 < watchdog < started 7 System Cotes`), `ibctl doctor --profile prod` **`7/7 PASS (0 WAIVED)`**, and untrusted UKI rejected. *(Shared nested-KVM `ubuntu-latest` CI overrides only `IBITUS_PROD_MAX_BOOT_SECS=20.0`.)*
+  - `run-poc1-functional.sh` (`7.969 s` / `2.00 MiB`), `run-dogfood-e2e.sh` (`7.644 s` / `2.48 MiB`, `7/7` Cotes), `run-v020-substrate-e2e.sh` (3-fail UEFI rollback + Day-0 + `ntp-daemon` + LUKS2), `run-luks2-e2e.sh` (`IBTPMv3` TPM-unseal + `luks2 < watchdog < cotes` + delegated `ResetNode` wipe), `run-maintenance-e2e.sh` (Day-0 Maintenance Mode), `run-installer-e2e.sh` (blank-NVMe unattended install + Boot 2), `run-kernel-caps-e2e.sh` (`3049 ms`), `run-sysext-e2e.sh --require-qemu`, and `run-ab-dr-e2e.sh` (`v0.2.0 <-> v0.3.0` upgrade, 3-fail rollback & offline `IBESC1\0` DR).
+  - `run-poc1-soak.sh --profile accelerated`: **`100,000` RPCs** (`0` err, **`60,320 rps`**, `p99=459 us`, `p99.9=842 us`), **`1,000` `SIGKILL` restarts** (`0` fail), **`17,280` TLS rotations** (`0` err), plus `timed-watcher` (`12×5 s` / `4,455` probes, `0` err). Optional literal 24-hour burn-in (`--profile full-24h`) is deferred to `v0.4.0`.
+  - Release ISO (`--tag v0.2.0 --offline --require-release-keys`): `11/11` verified assets, Boot 1 `COMPLETE` + Boot 2 (clean `swtpm` restart, LUKS2 TPM-unseal + watchdog + 7 Cotes).
 
 ---
 
@@ -53,9 +54,10 @@
 | :--- | :--- |
 | [`kernel/`](./kernel) | Hardened Linux `6.12+` LTS KSPP fragment (`linux-6.12-kspp.config`) and immutable `.cmdline` |
 | [`image/`](./image) | 8 GiB A/B GPT layout (`partitions-ab.sfdisk`), rootfs invariant manifest (`rootfs-manifest.toml`), `ntpd-rs.sha256`, and verifier |
-| [`scripts/`](./scripts) | `build-kernel.sh`, `build-ntpd-rs.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-installer-media.sh`, `build-release-images.sh`, `package-release.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-poc1-functional.sh`, `run-dogfood-e2e.sh`, `run-v020-substrate-e2e.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` |
+| [`tools/`](./tools) | Hardened static-PIE C11 storage utilities (`tools/storage-utils/`: `veritysetup`, `ibitus-dm-crypt`, `losetup`, `blkdiscard`, `ibitus-partprobe`) |
+| [`scripts/`](./scripts) | Image builders (`build-*.sh`, `enroll-ovmf-vars.sh`, `package-release.sh`), 10 QEMU/KVM E2E suites, `run-poc1-soak.sh`, unit tests (`test-*.sh`), and CI helpers |
 | [`toolchain/`](./toolchain) | Non-root container `Dockerfile` (`USER ibitus`) and host dependency detector (`check-host-deps.sh`) |
-| [`benchmarks/`](./benchmarks) | Rigorous benchmark methodology and machine-readable PoC-1 Go/No-Go gates (`poc1-gate.toml`) |
+| [`benchmarks/`](./benchmarks) | Rigorous benchmark methodology, empirical results, and machine-readable PoC-1 Go/No-Go gates (`poc1-gate.toml`) |
 | [`docs/`](./docs/README.md) | Script & partition documentation index linking cleanly to the main Diátaxis portal |
 
 ---
@@ -85,12 +87,18 @@ shellcheck image/verify-manifest.sh toolchain/check-host-deps.sh scripts/*.sh
 ./scripts/test-sync-agents.sh
 uirapia scan . --git-history=auto
 
-# Run full real QEMU/KVM + OVMF + swtpm PoC-1, Dogfood, v0.2.0 substrate & sysext tests (requires sibling ../ibitus-os):
+# Run all 10 live QEMU/KVM + OVMF + swtpm E2E suites + accelerated soak (requires sibling ../ibitus-os):
 ./scripts/run-poc1-functional.sh
 ./scripts/run-dogfood-e2e.sh
 ./scripts/run-v020-substrate-e2e.sh
-./scripts/run-sysext-e2e.sh
+./scripts/run-luks2-e2e.sh
+./scripts/run-maintenance-e2e.sh
+./scripts/run-installer-e2e.sh
 ./scripts/run-kernel-caps-e2e.sh
+./scripts/run-sysext-e2e.sh --require-qemu
+./scripts/run-prod-profile-e2e.sh
+./scripts/run-ab-dr-e2e.sh
+./scripts/run-poc1-soak.sh --profile accelerated
 ```
 
 Automated gates live in [`.sumex/pipeline.ts`](./.sumex/pipeline.ts) with AppSec policy in [`uirapia.toml`](./uirapia.toml).
