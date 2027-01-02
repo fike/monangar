@@ -13,7 +13,7 @@ Every validation published from **Monangar** follows the four methodological rul
 3. **Full Resource & Pipeline Accounting:** For EROFS vs. SquashFS over `dm-verity`, freeze the identical file tree and record image + hash tree size, peak page cache under memory caps, and `fio` random/sequential throughput. Across runtimes (OCI, MicroVM, WASI), compare equivalent distroless images and measure full-pipeline setup plus steady/peak RSS.
 4. **Crash Durability Validation:** Every stateful workload benchmark (PostgreSQL/SQLite) must pass abrupt `SIGKILL` / simulated power-loss runs auditing **zero lost committed transactions** before any throughput claim is accepted.
 
-## PoC-1..5 Gate Matrix (`v0.3.0` pre-release)
+## PoC-1..5 Gate Matrix (`v0.3.0`)
 
 | PoC | Scope | Primary Gate | Current Status |
 | :--- | :--- | :--- | :--- |
@@ -27,20 +27,20 @@ Every validation published from **Monangar** follows the four methodological rul
 
 The automated scripts (`run-poc1-functional.sh` and `run-dogfood-e2e.sh`) start polling `ibctl node info` immediately at `t = 0`. Because QEMU's virtual port forwarder (`hostfwd`) accepts TCP connections before the guest finishes booting, the first `ibctl` attempt waits out its default **`5.0 s` TLS handshake timeout** (`quatiara::transport::TransportTimeouts::default().tls_handshake`) before retrying.
 
-That creates a **5-second step**: idle boots finish inside the first window and report `~5.5 s`, while a busy host pushing real boot slightly past `5 s` jumps to `~10.7 s` even when the VM itself is ready in `7.2 s`.
+That creates a **5-second step**: idle boots finish inside the first window and report `~5.5 s`, while a busy host pushing real boot slightly past `5 s` jumps to `~10.7 s` even when the VM itself is ready in `7.2 s`. (The phase table below records the `v0.2.0` 6-Cotis baseline breakdown; in `v0.3.0`, `run-prod-profile-e2e.sh` measures `3.042 s` strict-prod boot and `run-dogfood-e2e.sh` measures `7.644 s` across all 7 System Cotes.)
 
-| Host Load Regime | Early Kernel Init (`kvm_intel`) | Actual Guest Ready (`oquenad: ready`) | First Encrypted API Reply (No Retry Wait) | Polled Harness Timer (`run-*.sh`) | Key Observation |
+| Host Load Regime (`v0.2.0` Phase Study) | Early Kernel Init (`kvm_intel`) | Actual Guest Ready (`oquenad: ready`) | First Encrypted API Reply (No Retry Wait) | Polled Harness Timer (`run-*.sh`) | Key Observation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Idle (`load ~0.23`)** | `0.22–0.27 s` | Ready ~`3.5 s` before the first `5.0 s` timeout | — | **`5.488–5.723 s`** (`5.475–5.555 s` Dogfood) | Warm reboot to `6/6` Cotes: **`~2.3 s`** (`ipisd` `1.38 MiB` RSS) |
 | **Light load (`load 0.48–1.24`)** | `3.67 s` *(probe)* | **`5.593–5.803 s`** | **`5.835 s`** | — | `ipisd: mounts ready` → `6/6` Cotes in **`0.18 s`** (`182 ms`, `1.40 MiB` RSS) |
 | **Busy CI contention (`load 6.0–7.4`)** | `5.27–6.82 s` | **`7.238 s`** | **`7.502 s`** | **`10.710–10.793 s`** *(+5 s step)* | Concurrent `sumex-worker`/Kata VMs triggered a second `5.0 s` `hostfwd` retry |
 | **Heavy burst (`load 10.80`)** | `4.48 s` | **`9.118 s`** (`arond`: `9.147 s`) | — | — | `dm-verity` + EROFS + `ext4` recovery finished in **`0.27 s`** — still **`< 10.0 s`** |
 
-**Why `< 10.0 s` still holds:** `ipisd` and all 6 System Cotes take under **`0.2 s`**, while UEFI firmware POST (`1.05–2.55 s`) and host-load-sensitive kernel startup dominate cold-boot time. Keeping the gate at `< 10.0 s` covers the full verified boot chain (Secure Boot, `dm-verity` without initramfs, TPM 2.0, 6 Cotes, PQ-mTLS + Cedar) and leaves realistic headroom for production LUKS2 TPM unseal, `ntpd-rs` NTS clock sync, physical firmware, and shared CI.
+**Why `< 10.0 s` still holds:** `ipisd` and all 7 System Cotes take under **`0.2 s`**, while UEFI firmware POST (`1.05–2.55 s`) and host-load-sensitive kernel startup dominate cold-boot time. Keeping the gate at `< 10.0 s` covers the full verified boot chain (Secure Boot, `dm-verity` without initramfs, TPM 2.0, 7 Cotes, PQ-mTLS + Cedar) and leaves realistic headroom for production LUKS2 TPM unseal, `ntpd-rs` NTS clock sync, physical firmware, and shared CI.
 
-## `v0.3.0` (Pre-Tag) Wave 8J Empirical Validation & Soak Results
+## `v0.3.0` Empirical Validation & Soak Results
 
-Latest bare-metal KVM results collected on clean `main` (`quatiara@84abc15`, `ibitus-os@f4d2356`, `boasaba@79621ec`, `monangar@1159e53`) under the strict default `< 10.0 s` boot gate (following Wave 8 hardening and prior fixes `ibitus-os#201`–`#204`, `quatiara#50`):
+Latest bare-metal KVM results collected on `v0.3.0` (`quatiara@84abc15`, `ibitus-os@f4d2356`, `boasaba@79621ec`, `monangar@1159e53` ahead of `v0.3.0` tag) under the strict default `< 10.0 s` boot gate (following Wave 8 hardening and prior fixes `ibitus-os#201`–`#204`, `quatiara#50`):
 
 | Suite / Profile | Command | Key Empirical Metrics | Outcome |
 | :--- | :--- | :--- | :--- |
@@ -51,8 +51,8 @@ Latest bare-metal KVM results collected on clean `main` (`quatiara@84abc15`, `ib
 | **PoC-1 Functional Regression** | `./scripts/run-poc1-functional.sh` | Boot **`7.969 s`**, `ipisd` RSS **`2.00 MiB`**, `dm-verity` tamper aborted fail-closed, untrusted SPIFFE denied | **PASS** |
 | **7-Cotis Dogfood Regression** | `./scripts/run-dogfood-e2e.sh` | Boot **`7.644 s`**, `ipisd` RSS **`2.48 MiB`**, `7/7` non-root Cotes, `lsm_denials=4`, `sysext` + OTA Slot B + TPM unseal + cross-reboot `ext4` | **PASS** |
 | **v0.2.0 Substrate Regression** | `./scripts/run-v020-substrate-e2e.sh` | `uefi_attempts=4`, `slot_b_exhausted=ibitus-slot-b+0-3.efi`, `fallback_to_slot_a_api=20.379 s`, `verity_errors_logged=10`, Day-0 seed + `ntp-daemon` + LUKS2 | **PASS** |
-| **LUKS2 / Maintenance / Installer / Kernel Caps / Sysext** | `run-{luks2,maintenance,installer,kernel-caps,sysext}-e2e.sh` | All 5 passed (`luks2` `42 s` incl. `luks2 < watchdog < cotes` & `ResetNode` wipe, `maintenance` `15 s`, `installer` `27 s`, `kernel-caps` `3049 ms`, `sysext --require-qemu` `16 s`) | **PASS** |
-| **Release ISO (`--require-release-keys`)** | `./scripts/build-release-images.sh --tag v0.2.0 --offline --require-release-keys` | `11/11` deterministic assets verified (`sbverify`, `veritysetup verify`), live Boot 1 `COMPLETE` + Boot 2 (`swtpm` restarted, LUKS2 TPM-unseal + watchdog + 7 Cotes) | **PASS** |
+| **LUKS2 / Maintenance / Installer / Kernel Caps / Sysext** | `./scripts/run-luks2-e2e.sh`, `run-maintenance-e2e.sh`, `run-installer-e2e.sh`, `run-kernel-caps-e2e.sh`, `run-sysext-e2e.sh --require-qemu` | All 5 passed (`luks2` `42 s` incl. `luks2 < watchdog < cotes` & `ResetNode` wipe, `maintenance` `15 s`, `installer` `27 s`, `kernel-caps` `3049 ms`, `sysext --require-qemu` `16 s`) | **PASS** |
+| **Release ISO (`--require-release-keys`)** | `./scripts/build-release-images.sh --tag v0.3.0 --out out/release-images --offline --require-release-keys` | `11/11` deterministic image assets verified (`sbverify`, `veritysetup verify`; `13/13` total release assets in `package-release.sh` / `release.yml`), live Boot 1 `COMPLETE` + Boot 2 (`swtpm` restarted, LUKS2 TPM-unseal + watchdog + 7 Cotes) | **PASS** |
 
 > **Soak Duration Honesty Note:** The `accelerated` profile exercises the full `17,280` rotation count (`24 h / 5 s`) using `SIGHUP` back-to-back, and `timed-watcher` exercises real `5 s` intervals across `60.031 s` (`12` rotations, `4,455` live handshake probes) via `oquenad`'s 1 s file watcher. The optional literal 24-hour wall-clock burn-in (`--profile full-24h`, `fike/monangar#45`) is deferred to **`v0.4.0`**:
 > ```bash
@@ -66,3 +66,10 @@ Latest bare-metal KVM results collected on clean `main` (`quatiara@84abc15`, `ib
 | Before `efivars` cache | Stalled (`>14 min` in `D` state) | — | — | — | `oquenad` read `efivars/SecureBoot-*` on every RPC (UEFI SMM `GetVariable` trap) |
 | After `ibitus-os#203` (`OnceLock`) | `260.697 s` | `384 rps` | `41,753 us` | `43,178 us` | Missing `TCP_NODELAY` triggered Linux `40 ms` `TCP_DELACK_MIN` |
 | After `quatiara#50` + `ibitus-os#204` (`TCP_NODELAY`) | **`1.589 s`** | **`62,921 rps`** | **`248 us`** | **`397 us`** | **164× faster** (`p99` 38× below `<15 ms` gate) |
+
+## Benchmark & Gate Verification Checklist
+
+1. [ ] Confirm `/dev/kvm`, OVMF, `swtpm`, `musl-gcc`, and sibling `../ibitus-os` (`v0.3.0`) via `./toolchain/check-host-deps.sh`.
+2. [ ] Validate fast offline invariants and machine-readable thresholds (`poc1-gate.toml`): `./scripts/verify.sh --strict`.
+3. [ ] Run `./scripts/run-prod-profile-e2e.sh` and `./scripts/run-poc1-soak.sh --profile accelerated` (plus `--profile timed-watcher` when testing file-watcher reload latency) on a quiet host (`scaling_governor=performance`).
+4. [ ] Record hardware/kernel/commit provenance alongside any updated `p50`/`p95`/`p99`/`p99.9`/`max` measurements.
