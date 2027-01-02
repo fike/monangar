@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # End-to-end live QEMU/KVM + OVMF Secure Boot + swtpm LUKS2 TPM 2.0 PCR-unseal boot,
-# watchdog-before-LUKS2 ordering, cross-reboot persistence, and delegated PID 1 ResetNode
+# LUKS2-then-watchdog-before-System-Cotes ordering, cross-reboot persistence, and delegated PID 1 ResetNode
 # cryptographic wipe verification (fike/ibitus-os#149).
 set -euo pipefail
 umask 0022
@@ -34,7 +34,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [--dry-run] [--host-port PORT] [--timeout SECS]
 
-Verifies live LUKS2 TPM 2.0 PCR-bound ([7,11,12]) unseal boot, watchdog-before-LUKS2
+Verifies live LUKS2 TPM 2.0 PCR-bound ([7,11,12]) unseal boot, LUKS2-then-watchdog-before-Cotes
 ordering, cross-reboot encrypted persistence, and delegated PID 1 ResetNode wipe in QEMU/KVM.
 EOF
 }
@@ -88,7 +88,7 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] Would build hardened kernel, static-pie musl daemons + ibitus-cryptsetup + storage-utils, and host ibctl/ibitus-cryptsetup"
     echo "[dry-run] Would boot QEMU/KVM Boot 1 to measure live PCRs 7, 11, 12 via ibctl aron quote"
     echo "[dry-run] Would seal LUKS2 key via ibitus-cryptsetup seal-tpm2 --swtpm-sock, inject state-luks.sealed on ESP, encrypt ext4 into LUKS2 GPT partition 6"
-    echo "[dry-run] Would boot QEMU/KVM Boot 2 (--watchdog --allow-reboot), verify watchdog-before-LUKS2, cross-reboot persistence on Boot 3, and delegated ResetNode wipe"
+    echo "[dry-run] Would boot QEMU/KVM Boot 2 (--watchdog --allow-reboot), verify LUKS2->watchdog->System Cotes ordering, cross-reboot persistence on Boot 3, and delegated ResetNode wipe"
     exit 0
 fi
 
@@ -686,14 +686,17 @@ assert jwt.count(".") == 2, jwt
 print("  Boot 4 Slot B IBTPMv3 LUKS2 unseal + persistence + aron JWT verified!")
 PY
 
-# Verify watchdog was activated BEFORE LUKS2 state mount in serial log.
-wdt_line="$(grep -n "ipisd: watchdog active" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+# Verify deferred watchdog ordering (matches fike/ibitus-os#215):
+# LUKS2 state mount finishes first, watchdog arms before System Cotes start.
 luks_line="$(grep -n "ipisd: state partition mounted (luks2+ext4)" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
-if [ -z "${wdt_line}" ] || [ -z "${luks_line}" ] || [ "${wdt_line}" -ge "${luks_line}" ]; then
-    echo "ERROR: watchdog ordering violation (watchdog line=${wdt_line:-none}, luks2 line=${luks_line:-none})" >&2
+wdt_line="$(grep -n "ipisd: watchdog active" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+cotes_line="$(grep -nE "ipisd: started [0-9]+ System Cotes" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+if [ -z "${luks_line}" ] || [ -z "${wdt_line}" ] || [ -z "${cotes_line}" ] || \
+   [ "${luks_line}" -ge "${wdt_line}" ] || [ "${wdt_line}" -ge "${cotes_line}" ]; then
+    echo "ERROR: watchdog ordering violation (luks2=${luks_line:-none}, watchdog=${wdt_line:-none}, cotes=${cotes_line:-none})" >&2
     exit 1
 fi
-echo "  watchdog-before-LUKS2 ordering verified (line ${wdt_line} < ${luks_line})!"
+echo "  LUKS2->watchdog->System Cotes ordering verified (luks2=${luks_line} < watchdog=${wdt_line} < cotes=${cotes_line})!"
 
 echo "==> Step 6/6: Live delegated PID 1 ResetNode cryptographic wipe verification"
 reset_resp="$(run_ibctl_op --output json node reset \

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Minimal static-pie musl veritysetup for IbitusOS immutable rootfs (fike/ibitus-os#149). */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -72,6 +73,7 @@ struct dm_target_spec_abi {
 #define DM_DEV_CREATE  _IOWR(DM_IOCTL_TYPE, 3, struct dm_ioctl_abi)
 #define DM_DEV_REMOVE  _IOWR(DM_IOCTL_TYPE, 4, struct dm_ioctl_abi)
 #define DM_DEV_SUSPEND _IOWR(DM_IOCTL_TYPE, 6, struct dm_ioctl_abi)
+#define DM_DEV_STATUS  _IOWR(DM_IOCTL_TYPE, 7, struct dm_ioctl_abi)
 #define DM_TABLE_LOAD  _IOWR(DM_IOCTL_TYPE, 9, struct dm_ioctl_abi)
 
 static unsigned int dm_major(uint64_t dev) {
@@ -83,8 +85,11 @@ static unsigned int dm_minor(uint64_t dev) {
 }
 
 static bool is_valid_dm_name(const char *s) {
+    if (s == NULL) {
+        return false;
+    }
     size_t len = strlen(s);
-    if (len == 0 || len > 120) {
+    if (len == 0 || len > 120 || strcmp(s, ".") == 0 || strcmp(s, "..") == 0) {
         return false;
     }
     for (size_t i = 0; i < len; i++) {
@@ -92,6 +97,23 @@ static bool is_valid_dm_name(const char *s) {
         bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
         if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_safe_dev_path(const char *s) {
+    if (s == NULL || s[0] != '/') {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len < 2 || len > 256 || s[len - 1] == '/' || strstr(s, "..") != NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c >= 0x7f) {
             return false;
         }
     }
@@ -163,11 +185,15 @@ static int attach_ro_loop(const char *file_path, char *out_path, size_t out_len)
         return -1;
     }
     struct stat st;
-    if (stat(out_path, &st) != 0) {
+    if (lstat(out_path, &st) != 0) {
         if (errno != ENOENT || mknod(out_path, S_IFBLK | 0660, makedev(7, (unsigned int)loop_num)) != 0) {
             close(img_fd);
             return -1;
         }
+    } else if (!S_ISBLK(st.st_mode)) {
+        close(img_fd);
+        errno = ENOTBLK;
+        return -1;
     }
     int loop_fd = open(out_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (loop_fd < 0) {
@@ -204,6 +230,68 @@ static void detach_loop_quiet(const char *loop_path) {
     }
 }
 
+static bool loop_backing_is_verity(const char *loop_name) {
+    char backing_sys[256];
+    int n = snprintf(backing_sys, sizeof(backing_sys), "/sys/block/%s/loop/backing_file", loop_name);
+    if (n < 0 || (size_t)n >= sizeof(backing_sys)) {
+        return false;
+    }
+    int fd = open(backing_sys, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char path[512];
+    ssize_t r = read(fd, path, sizeof(path) - 1);
+    close(fd);
+    if (r <= 0) {
+        return false;
+    }
+    path[r] = '\0';
+    while (r > 0 && (path[r - 1] == '\n' || path[r - 1] == '\r')) {
+        path[--r] = '\0';
+    }
+    const char *suffix = ".verity";
+    size_t slen = strlen(suffix);
+    return (size_t)r >= slen && strcmp(path + (size_t)r - slen, suffix) == 0;
+}
+
+static size_t collect_verity_slave_loops(uint64_t dev, char out_loops[4][64]) {
+    char slaves_dir[128];
+    int n = snprintf(
+        slaves_dir,
+        sizeof(slaves_dir),
+        "/sys/dev/block/%u:%u/slaves",
+        dm_major(dev),
+        dm_minor(dev)
+    );
+    if (n < 0 || (size_t)n >= sizeof(slaves_dir)) {
+        return 0;
+    }
+    DIR *dp = opendir(slaves_dir);
+    if (dp == NULL) {
+        return 0;
+    }
+    size_t count = 0;
+    struct dirent *ent;
+    while (count < 4 && (ent = readdir(dp)) != NULL) {
+        if (strncmp(ent->d_name, "loop", 4) != 0) {
+            continue;
+        }
+        if (ent->d_name[4] < '0' || ent->d_name[4] > '9') {
+            continue;
+        }
+        if (!loop_backing_is_verity(ent->d_name)) {
+            continue;
+        }
+        int ln = snprintf(out_loops[count], sizeof(out_loops[count]), "/dev/%s", ent->d_name);
+        if (ln > 0 && (size_t)ln < sizeof(out_loops[count])) {
+            count++;
+        }
+    }
+    closedir(dp);
+    return count;
+}
+
 static int cmd_close(const char *dm_name) {
     if (!is_valid_dm_name(dm_name)) {
         fprintf(stderr, "veritysetup: invalid mapper name '%s'\n", dm_name);
@@ -215,6 +303,12 @@ static int cmd_close(const char *dm_name) {
         return 1;
     }
     struct dm_ioctl_abi hdr;
+    char slave_loops[4][64];
+    size_t slave_count = 0;
+    init_dm_hdr(&hdr, dm_name, 0);
+    if (ioctl(ctrl_fd, DM_DEV_STATUS, &hdr) == 0 && hdr.dev != 0) {
+        slave_count = collect_verity_slave_loops(hdr.dev, slave_loops);
+    }
     init_dm_hdr(&hdr, dm_name, 0);
     int rc = ioctl(ctrl_fd, DM_DEV_REMOVE, &hdr);
     int saved = errno;
@@ -223,6 +317,9 @@ static int cmd_close(const char *dm_name) {
         fprintf(stderr, "veritysetup: DM_DEV_REMOVE '%s': %s\n", dm_name, strerror(saved));
         return 1;
     }
+    for (size_t i = 0; i < slave_count; i++) {
+        detach_loop_quiet(slave_loops[i]);
+    }
     char node[256];
     snprintf(node, sizeof(node), "/dev/mapper/%s", dm_name);
     (void)unlink(node);
@@ -230,6 +327,10 @@ static int cmd_close(const char *dm_name) {
 }
 
 static int cmd_open(const char *data_dev, const char *dm_name, const char *hash_arg, const char *root_hash) {
+    if (!is_safe_dev_path(data_dev)) {
+        fprintf(stderr, "veritysetup: invalid data device path '%s'\n", data_dev);
+        return 2;
+    }
     if (!is_valid_dm_name(dm_name)) {
         fprintf(stderr, "veritysetup: invalid mapper name '%s'\n", dm_name);
         return 2;
@@ -254,6 +355,9 @@ static int cmd_open(const char *data_dev, const char *dm_name, const char *hash_
     size_t got = 0;
     while (got < sizeof(sb)) {
         ssize_t r = read(hfd, sb + got, sizeof(sb) - got);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
         if (r <= 0) {
             close(hfd);
             fprintf(stderr, "veritysetup: short dm-verity superblock read\n");
@@ -322,7 +426,7 @@ static int cmd_open(const char *data_dev, const char *dm_name, const char *hash_
         return 1;
     }
 
-    uint8_t buf[4096];
+    _Alignas(struct dm_ioctl_abi) uint8_t buf[4096];
     struct dm_ioctl_abi *hdr = (struct dm_ioctl_abi *)buf;
     init_dm_hdr(hdr, dm_name, DM_READONLY_FLAG);
     snprintf(hdr->uuid, sizeof(hdr->uuid), "CRYPT-VERITY-%s", dm_name);
@@ -338,15 +442,27 @@ static int cmd_open(const char *data_dev, const char *dm_name, const char *hash_
     memset(buf, 0, sizeof(buf));
     init_dm_hdr(hdr, dm_name, DM_READONLY_FLAG);
     hdr->target_count = 1;
-    struct dm_target_spec_abi *spec = (struct dm_target_spec_abi *)(buf + sizeof(*hdr));
-    spec->sector_start = 0;
     uint64_t sectors_per_blk = (uint64_t)(data_blk_sz / 512);
-    spec->length = data_blocks * sectors_per_blk;
-    spec->next = 0;
-    snprintf(spec->target_type, sizeof(spec->target_type), "verity");
+    if (data_blocks > UINT64_MAX / sectors_per_blk) {
+        fprintf(stderr, "veritysetup: data_blocks * sectors_per_blk overflow\n");
+        init_dm_hdr(hdr, dm_name, 0);
+        (void)ioctl(ctrl_fd, DM_DEV_REMOVE, hdr);
+        close(ctrl_fd);
+        if (attached_hash_loop) {
+            detach_loop_quiet(hash_loop);
+        }
+        return 1;
+    }
+    struct dm_target_spec_abi spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.sector_start = 0;
+    spec.length = data_blocks * sectors_per_blk;
+    spec.next = 0;
+    snprintf(spec.target_type, sizeof(spec.target_type), "verity");
+    memcpy(buf + sizeof(*hdr), &spec, sizeof(spec));
 
-    char *params = (char *)(buf + sizeof(*hdr) + sizeof(*spec));
-    size_t max_params = sizeof(buf) - sizeof(*hdr) - sizeof(*spec);
+    char *params = (char *)(buf + sizeof(*hdr) + sizeof(spec));
+    size_t max_params = sizeof(buf) - sizeof(*hdr) - sizeof(spec);
     int pn = snprintf(
         params,
         max_params,
@@ -369,7 +485,7 @@ static int cmd_open(const char *data_dev, const char *dm_name, const char *hash_
         }
         return 1;
     }
-    hdr->data_size = (uint32_t)(sizeof(*hdr) + sizeof(*spec) + (size_t)pn + 1);
+    hdr->data_size = (uint32_t)(sizeof(*hdr) + sizeof(spec) + (size_t)pn + 1);
     if (ioctl(ctrl_fd, DM_TABLE_LOAD, hdr) != 0) {
         fprintf(stderr, "veritysetup: DM_TABLE_LOAD '%s': %s\n", dm_name, strerror(errno));
         init_dm_hdr(hdr, dm_name, 0);

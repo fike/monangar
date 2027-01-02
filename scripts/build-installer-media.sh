@@ -650,7 +650,7 @@ cat > "${OUT_IPXE}" <<EOF
 # IbitusOS unattended bare-metal installer iPXE chain script (fike/monangar#12).
 isset \${base-url} || set base-url https://boot.ibitus.internal/v${OS_VERSION}
 echo Booting IbitusOS unattended installer from \${base-url}/${EFI_NAME}
-chain --autofree \${base-url}/${EFI_NAME} || shell
+chain --autofree \${base-url}/${EFI_NAME} || reboot
 EOF
 
 (

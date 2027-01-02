@@ -68,17 +68,6 @@ jobs:
           ./scripts/verify.sh --strict
           ./scripts/release-check.sh --tag "$RELEASE_TAG" --skip-verify
 
-      - name: Cache kernel, ntpd-rs, and Cargo artifacts
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            monangar/cache
-            ibitus-os/target
-            .cargo-cache
-          key: release-${{ runner.os }}-${{ hashFiles('monangar/kernel/**', 'monangar/image/ntpd-rs.sha256', 'monangar/toolchain/Dockerfile', 'ibitus-os/Cargo.lock') }}
-          restore-keys: |
-            release-${{ runner.os }}-
-
       - name: Build reproducible monangar toolchain container
         run: |
           docker build -t monangar-toolchain:release monangar/toolchain
@@ -105,6 +94,7 @@ jobs:
       - name: Package deterministic factory archive, UKI/disk/ISO assets & CycloneDX 1.6 SBOM
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REQUIRE_RELEASE_KEYS: ${{ github.event_name == 'push' && '1' || '0' }}
         run: |
           mkdir -p "${PWD}/.cargo-cache"
           docker_args=(
@@ -116,6 +106,7 @@ jobs:
             -e HOME=/tmp/home
             -e IBITUS_OS_DIR=/workspace/ibitus-os
             -e RELEASE_TAG="$RELEASE_TAG"
+            -e REQUIRE_RELEASE_KEYS="$REQUIRE_RELEASE_KEYS"
             -w /workspace/monangar
           )
           key_dir="${RUNNER_TEMP}/release-keys"
@@ -134,7 +125,11 @@ jobs:
           docker run "${docker_args[@]}" monangar-toolchain:release \
             bash -euo pipefail -c '
               mkdir -p "${HOME}"
-              ./scripts/package-release.sh --tag "$RELEASE_TAG" --out dist
+              pkg_args=(--tag "$RELEASE_TAG" --out dist)
+              if [ "${REQUIRE_RELEASE_KEYS}" = "1" ]; then
+                pkg_args+=(--require-release-keys)
+              fi
+              ./scripts/package-release.sh "${pkg_args[@]}"
             '
           cd monangar/dist
           expected=(

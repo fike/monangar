@@ -22,6 +22,7 @@ SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1765641600}"
 KERNEL_VERSION="${IBITUS_KERNEL_VERSION:-6.12.121}"
 NTPD_VERSION="${IBITUS_NTPD_RS_VERSION:-1.9.0}"
 REQUIRE_UEFI_KEY=0
+REQUIRE_RELEASE_KEYS=0
 OFFLINE=0
 DRY_RUN=0
 
@@ -46,6 +47,7 @@ Options:
   --pcr-policy-key <PATH>   ECDSA P-256 PKCS#8 DER PCR policy key (env: IBITUS_PCR_POLICY_KEY_DER)
   --source-date-epoch SECS  Reproducible build timestamp (default: 1765641600)
   --require-uefi-key        Fail closed if --uefi-key/--uefi-cert are omitted
+  --require-release-keys    Fail closed if --uefi-key/--uefi-cert or --pcr-policy-key are omitted
   --offline                 Require cached kernel/ntpd-rs/crates (no network access)
   --dry-run                 Validate inputs and print planned build steps without building
   -h, --help                Show this help message
@@ -70,6 +72,7 @@ while [ "$#" -gt 0 ]; do
         --pcr-policy-key) require_arg "$@"; PCR_POLICY_KEY="$2"; shift 2 ;;
         --source-date-epoch) require_arg "$@"; SOURCE_DATE_EPOCH="$2"; shift 2 ;;
         --require-uefi-key) REQUIRE_UEFI_KEY=1; shift ;;
+        --require-release-keys) REQUIRE_UEFI_KEY=1; REQUIRE_RELEASE_KEYS=1; shift ;;
         --offline) OFFLINE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -118,6 +121,10 @@ if { [ -n "$UEFI_KEY" ] && [ -z "$UEFI_CERT" ]; } || { [ -z "$UEFI_KEY" ] && [ -
 fi
 if [ "$REQUIRE_UEFI_KEY" -eq 1 ] && [ -z "$UEFI_KEY" ]; then
     echo "ERROR: --require-uefi-key requires institutional IBITUS_UEFI_KEY and IBITUS_UEFI_CERT" >&2
+    exit 1
+fi
+if [ "$REQUIRE_RELEASE_KEYS" -eq 1 ] && [ -z "$PCR_POLICY_KEY" ]; then
+    echo "ERROR: --require-release-keys requires institutional IBITUS_PCR_POLICY_KEY_DER" >&2
     exit 1
 fi
 
@@ -310,7 +317,7 @@ mkdir -p \
     "${ROOTFS_DIR}/run" \
     "${ROOTFS_DIR}/tmp"
 
-for bin in ipisd oquenad pisasud pisand arond ocad ibitus-cotis-probe maiand; do
+for bin in ipisd oquenad pisasud pisand arond ocad maiand; do
     install -m 0755 "${MUSL_DIR}/${bin}" "${ROOTFS_DIR}/usr/libexec/ibitus/${bin}"
 done
 install -m 0755 "${NTPD_OUT_DIR}/ntp-daemon" "${ROOTFS_DIR}/usr/libexec/ibitus/ntp-daemon"
@@ -389,6 +396,7 @@ args = [
     "--tpmrm", "/dev/tpmrm0",
     "--ca-cert", "/var/lib/ibitus/certs/ca.pem",
     "--svid-cert", "/var/lib/ibitus/arond/svid.pem",
+    "--svid-key-mode", "0640",
     "--svid-status-path", "/run/ibitus/arond/svid-status.json",
     "--state-dir", "/var/lib/ibitus",
     "--trust-domain", "ibitus.internal",
