@@ -60,6 +60,11 @@ jobs:
           install -m 0755 "${RUNNER_TEMP}/uirapia-${UIRAPIA_VERSION}-${UIRAPIA_TARGET}/uirapia" "${RUNNER_TEMP}/bin/uirapia"
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
+      - name: Install musl-tools for strict verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools binutils file
+
       - name: Run strict verification and release readiness gates
         working-directory: monangar
         env:
