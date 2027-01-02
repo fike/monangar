@@ -6,11 +6,91 @@
 
 New to the project? Start with [IbitusOS in 5 Minutes](https://fike.github.io/ibitus-os/docs/tutorials/ibitusos-in-5-minutes.html), or jump to the source guides in [`ibitus-os/docs/`](https://github.com/fike/ibitus-os/blob/main/docs/README.md):
 
+- **End-to-End `v0.3.0` Guides (`ibitus-os`):**
+  - **Download, Verify & Install:** [`download-verify-and-install.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/download-verify-and-install.md) ([Docs Portal HTML](https://fike.github.io/ibitus-os/docs/how-to/download-verify-and-install.html))
+  - **Day-2 Operations:** [`day2-node-operations.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/day2-node-operations.md) ([Docs Portal HTML](https://fike.github.io/ibitus-os/docs/how-to/day2-node-operations.html))
+  - **Known Issues & Limitations (`v0.3.0`):** [`known-issues-and-limitations.md`](https://github.com/fike/ibitus-os/blob/main/docs/reference/known-issues-and-limitations.md) ([Docs Portal HTML](https://fike.github.io/ibitus-os/docs/reference/known-issues-and-limitations.html))
 - **Tutorials & How-To:** [`quickstart-poc1.md`](https://github.com/fike/ibitus-os/blob/main/docs/tutorials/quickstart-poc1.md), [`reproducible-uki-erofs-images.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/reproducible-uki-erofs-images.md), [`open-source-release-and-governance.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/open-source-release-and-governance.md)
 - **Key Management, Rotation & Loss Recovery (`v0.3.0`):** [`key-management-rotation-and-loss.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/key-management-rotation-and-loss.md) ([Docs Portal HTML](https://fike.github.io/ibitus-os/docs/how-to/key-management-rotation-and-loss.html))
 - **Reference:** [`poc-gates-and-status.md`](https://github.com/fike/ibitus-os/blob/main/docs/reference/poc-gates-and-status.md)
 
 ![IbitusOS Measured Immutable Boot Chain and 8 GiB GPT A/B Layout](./assets/boot-chain-immutable-ab.svg)
+
+## `v0.3.0` Published Release Assets, Download & Verification
+
+All **15 signed assets** for `monangar` `v0.3.0` are published at [`https://github.com/fike/monangar/releases/tag/v0.3.0`](https://github.com/fike/monangar/releases/tag/v0.3.0) (direct download URL pattern: `https://github.com/fike/monangar/releases/download/v0.3.0/<asset>`):
+
+| Asset | Role |
+| :--- | :--- |
+| `monangar-v0.3.0-disk-x86_64.img.zst` | `zstd`-compressed 8 GiB GPT A/B disk image (`--prod-profile`: `--require-luks2 --require-watchdog`) |
+| `monangar-v0.3.0-installer-x86_64.iso` | UEFI El Torito unattended bare-metal installer ISO (`x86_64` UEFI-only) |
+| `monangar-v0.3.0-installer-x86_64.efi` | Signed UEFI unattended installer UKI (`ibitus-install`) |
+| `monangar-v0.3.0-installer-x86_64.ipxe` | iPXE chain script (`${base-url}` defaults to `https://boot.ibitus.internal/v0.3.0`) |
+| `monangar-v0.3.0-slot-a.efi` | Signed Slot A UKI (`--require-luks2 --require-watchdog`) |
+| `monangar-v0.3.0-slot-b.efi` | Signed Slot B UKI (`--require-luks2 --require-watchdog`) |
+| `monangar-v0.3.0-rootfs.erofs` | Deterministic `zstd` EROFS read-only root filesystem |
+| `monangar-v0.3.0-rootfs.verity` | SHA-256 `dm-verity` Merkle hash tree |
+| `monangar-v0.3.0-rootfs.verity.env` | `DATA_BLOCKS`, `NUM_SECTORS`, `ROOT_HASH`, `SALT`, `HASH_START_BLOCK` |
+| `monangar-v0.3.0-pcr-policy.json` | RFC 6979 ECDSA P-256 `IBTPMv3` `PolicyAuthorize` bundle (`key_id: "ibitus-release-v0.3.0"`, `authorized_pcrs: [11]`, entries `slot-a`, `slot-b`) |
+| `monangar-v0.3.0-uefi-signing.crt` | Public UEFI Secure Boot `db` X.509 signing certificate (PEM) |
+| `monangar-v0.3.0-factory.tar.gz` | Deterministic image factory scripts, configs, and C11 storage utilities |
+| `monangar-v0.3.0.cdx.json` | CycloneDX 1.6 SBOM + OpenVEX document |
+| `SHA256SUMS.txt` | SHA-256 checksums for all 13 `monangar-v0.3.0*` assets |
+| `SHA256SUMS.txt.sigstore.json` | Keyless Sigstore Cosign bundle for `SHA256SUMS.txt` |
+
+### Download & Verify Commands
+
+```bash
+# Download all 15 release assets via gh CLI:
+gh release download v0.3.0 -R fike/monangar -D ./monangar-v0.3.0
+cd ./monangar-v0.3.0
+
+# Or download selected files via curl:
+curl --proto '=https' --tlsv1.2 -fsSLO \
+  https://github.com/fike/monangar/releases/download/v0.3.0/SHA256SUMS.txt \
+  -O https://github.com/fike/monangar/releases/download/v0.3.0/SHA256SUMS.txt.sigstore.json \
+  -O https://github.com/fike/monangar/releases/download/v0.3.0/monangar-v0.3.0-uefi-signing.crt \
+  -O https://github.com/fike/monangar/releases/download/v0.3.0/monangar-v0.3.0-pcr-policy.json \
+  -O https://github.com/fike/monangar/releases/download/v0.3.0/monangar-v0.3.0-installer-x86_64.iso
+
+# 1. Verify keyless Sigstore Cosign signature over SHA256SUMS.txt:
+cosign verify-blob \
+  --bundle SHA256SUMS.txt.sigstore.json \
+  --certificate-identity "https://github.com/fike/monangar/.github/workflows/release.yml@refs/tags/v0.3.0" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  SHA256SUMS.txt
+
+# 2. Verify SHA-256 checksums (use --ignore-missing when verifying a partial curl subset):
+sha256sum -c SHA256SUMS.txt
+# sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# 3. Verify SLSA Build Provenance attestations on published assets:
+gh attestation verify monangar-v0.3.0-uefi-signing.crt --repo fike/monangar
+gh attestation verify monangar-v0.3.0-pcr-policy.json --repo fike/monangar
+gh attestation verify monangar-v0.3.0-installer-x86_64.iso --repo fike/monangar
+
+# 4. Verify UEFI PE Authenticode UKIs, dm-verity rootfs, and inspect PCR policy:
+sbverify --cert monangar-v0.3.0-uefi-signing.crt monangar-v0.3.0-installer-x86_64.efi
+sbverify --cert monangar-v0.3.0-uefi-signing.crt monangar-v0.3.0-slot-a.efi
+sbverify --cert monangar-v0.3.0-uefi-signing.crt monangar-v0.3.0-slot-b.efi
+
+ROOT_HASH="$(awk -F= '/^ROOT_HASH=/{print $2; exit}' monangar-v0.3.0-rootfs.verity.env)"
+veritysetup verify monangar-v0.3.0-rootfs.erofs monangar-v0.3.0-rootfs.verity "${ROOT_HASH}"
+
+python3 -m json.tool monangar-v0.3.0-pcr-policy.json
+```
+
+### Install/Boot Summary & `v0.3.0` Caveats
+
+- **Secure Boot `db` enrollment (`monangar-v0.3.0-uefi-signing.crt`):** Convert PEM to DER (`openssl x509 -in monangar-v0.3.0-uefi-signing.crt -outform DER -out uefi-signing.der`) and enroll it into UEFI `db` in firmware Setup or OVMF Device Manager / `virt-fw-vars`. (`../scripts/enroll-ovmf-vars.sh` generates local test keys for KVM E2Es and does not enroll `monangar-v0.3.0-uefi-signing.crt`.)
+- **Unattended ISO (`monangar-v0.3.0-installer-x86_64.iso`):** Write to USB via `sudo dd if=monangar-v0.3.0-installer-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync`. **Destructive auto-wipe warning:** `ibitus-install` has no confirmation prompt and automatically wipes and partitions the first non-removable disk `>= 5 GiB` (`nvme*` > `vd*` > `sd*`); detach any disks with data you want to keep before booting.
+- **iPXE PXE boot (`monangar-v0.3.0-installer-x86_64.ipxe` + `.efi`):** Host both files on HTTP/HTTPS; override `${base-url}` in DHCP/iPXE if not serving from the default `https://boot.ibitus.internal/v0.3.0`.
+- **Raw disk image (`monangar-v0.3.0-disk-x86_64.img.zst`):** Decompress with `zstd -d monangar-v0.3.0-disk-x86_64.img.zst -o ibitus-disk.img`. Note that `disk-x86_64.img.zst` ships with `--prod-profile` (`--require-luks2 --require-watchdog`) and an unformatted `state` partition (partition 6) without `state-luks.sealed`.
+- **Generic release `system-cotes.toml` & builder/test caveats:**
+  - The generic release `system-cotes.toml` configures steady-state mTLS without `--allow-maintenance-mode` or `day0-seed.json`; use `build-installer-media.sh --day0-seed` (or `--allow-maintenance-mode`) when deploying Day-0 Maintenance Mode or custom PKI.
+  - `build-sysext.sh` and `build-uki-disk.sh` default `--os-version` to `0.2.0` (pass `--os-version 0.3.0`); `build-sysext.sh` requires Python `3.14+` (`compression.zstd`).
+  - Live QEMU/KVM E2E scripts require `x86_64` `/dev/kvm`; `run-prod-profile-e2e.sh` defaults `IBITUS_PROD_MAX_BOOT_SECS=10.0` (`20.0` in nested-KVM CI), and QEMU `hostfwd` polling causes a 5 s staircase jump in `run-poc1-functional.sh` / `run-dogfood-e2e.sh` when guest startup crosses `5.0 s`.
+- **Full end-to-end guides (`ibitus-os`):** See [`download-verify-and-install.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/download-verify-and-install.md) ([HTML](https://fike.github.io/ibitus-os/docs/how-to/download-verify-and-install.html)), [`day2-node-operations.md`](https://github.com/fike/ibitus-os/blob/main/docs/how-to/day2-node-operations.md) ([HTML](https://fike.github.io/ibitus-os/docs/how-to/day2-node-operations.html)), and [`known-issues-and-limitations.md`](https://github.com/fike/ibitus-os/blob/main/docs/reference/known-issues-and-limitations.md) ([HTML](https://fike.github.io/ibitus-os/docs/reference/known-issues-and-limitations.html)).
 
 ## Operator & Release Engineer Guide ("Who Will Use It")
 
