@@ -34,7 +34,7 @@
 | **Online (downloads inputs)** | `build-kernel.sh`, `build-ntpd-rs.sh`, `package-release.sh` *(without `--offline`)* | Downloads PGP/SHA-256-pinned tarballs from `kernel.org` / upstream crates |
 | **Fully Offline** | `image/verify-manifest.sh`, `build-erofs-verity.sh`, `build-uki-disk.sh`, `build-sysext.sh`, `run-qemu-poc1.sh`, `run-sysext-e2e.sh`, `run-kernel-caps-e2e.sh` | Zero outbound network access required |
 
-## Verified Capabilities (`v0.3.0` ready on `main`, pre-tag)
+## Verified Capabilities (`v0.3.0`)
 
 - **Kernel Hardening (`kernel/linux-6.12-kspp.config`, `scripts/build-kernel.sh`):** Downloads and verifies PGP + SHA-256 checksums against `cdn.kernel.org`, merges KSPP flags (`CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY=y`, `CONFIG_EROFS_FS=y`, `CONFIG_DM_VERITY=y`, `CONFIG_DM_INIT=y`, legacy cgroup v1 symbols unset + `cgroup_no_v1=all`), enables the Kubernetes/Cilium/CSI profile (`CONFIG_DEBUG_INFO_BTF=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_PSI=y`, `veth`/bridge/VLAN/VXLAN/Geneve/bonding/VRF/`nftables`, NVMe multipath, VirtIO-SCSI, `XFS`; signed `.ko` modules in `--profile signed-modules`), removes DRM/sound/Bluetooth/wireless drivers, and compiles Linux `6.12.121` (`pahole` required for BTF).
 - **Hardened Static-PIE Storage Utilities (`tools/storage-utils/`, `scripts/build-storage-utils.sh`):** Compiles `veritysetup`, `ibitus-dm-crypt`, `losetup`, `blkdiscard`, and `ibitus-partprobe` as static-PIE `musl` binaries hardened against `uint64_t` overflow, DM parameter injection, symlink races, alignment UB, and `EINTR`. Audited by **CodeQL `c-cpp`** and packaged in the factory tarball (`tools/`).

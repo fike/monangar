@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
+### Added
+
+- **Static-PIE `musl` Storage Utilities & Live LUKS2/`sysext`/OTA E2Es (`#49`)**: Built static-PIE `musl` storage utilities (`ibitus-cryptsetup`, `ibitus-sign-pcr-policy`) and added live LUKS2, `sysext`, and OTA end-to-end validation scripts.
+- **Kubernetes, Cilium BTF/eBPF, Datacenter Netlink & CSI Kernel Config (`#50`)**: Enabled kernel `6.12.121` Kconfig options for Kubernetes, Cilium BTF/eBPF, datacenter bonding/bridge/VRF netlink, and CSI storage.
+- **`IBTPMv3` `pcr-policy.json` A/B OTA Continuity (`#51`)**: Integrated `IBTPMv3` `PolicyAuthorize` `pcr-policy.json` signing and verification into A/B OTA continuity tests and `ibctl --yes`.
+- **Day-0 Maintenance Mode E2E & Unattended NVMe Installer Media (`#52`)**: Added live Day-0 Maintenance Mode E2E validation and unattended NVMe installer UKI/ISO/iPXE media generation.
+- **Strict Prod Profile, A/B DR, `poc1-soak` Drivers & KVM E2E CI (`#54`)**: Added `run-prod-profile-e2e.sh`, `run-ab-dr-e2e.sh`, `poc1-soak` drivers, and the `.github/workflows/kvm-e2e.yml` KVM CI workflow.
+- **Reproducible Signed UKI, GPT A/B Disk & Installer ISO Release Packaging (`#55`)**: Packaged and deterministically signed all production OS, installer, PCR policy, and UEFI cert release assets in `build-release-images.sh` and `release.yml`.
+
+### Fixed
+
+- **Rootfs Binary Parity, Ed25519 Day-0 E2E & `ntp-daemon` Supervision (`#47`)**: Enforced rootfs binary parity, verified Ed25519 Day-0 seed ingestion in E2E, and supervised static `musl` `ntp-daemon` as the 7th System Cotis.
+- **Shared `common.sh`, EROFS/LUKS2 Audits & KSPP Tightening (`#48`)**: Extracted shared `scripts/lib/common.sh`, hardened EROFS/LUKS2 audits, fixed UKI/tarball reproducibility, and tightened KSPP kernel configuration.
+- **Wave 8I Hardening, Institutional Release Keys & Watchdog/SLA Alignment (`#59`)**: Hardened `storage-utils`, enforced institutional non-snakeoil release keys (`--require-release-keys`), aligned watchdog ordering checks to deferred LUKS2 boot arming, added bounded `IBITUS_PROD_MAX_BOOT_SECS`, and resolved CodeQL C/C++ findings.
+
+### Changed
+
+- **Unified 4-Repo Scripts, Sumex CI & Release Workflows (`#53`, `#56`)**: Unified shared verification/packaging scripts across all 4 repositories and synced `release-check.sh` and Sumex/release workflows.
+- **Toolchain Update & Documentation/Benchmark Refresh (`#38`, `#39`, `#40`, `#41`, `#60`)**: Updated Rust toolchain image in `/toolchain`, added boot-latency phase analysis, and refreshed `README.md`, `docs/README.md`, and `benchmarks/README.md` with Wave 8J results for `v0.3.0`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
