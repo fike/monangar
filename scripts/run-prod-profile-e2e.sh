@@ -642,10 +642,14 @@ print(
 )
 PY
 
-wdt_line="$(grep -n "ipisd: watchdog active" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+# Verify deferred watchdog ordering (matches fike/ibitus-os#215):
+# LUKS2 state mount finishes first, watchdog arms before System Cotes start.
 luks_line="$(grep -n "ipisd: state partition mounted (luks2+ext4)" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
-if [ -z "${wdt_line}" ] || [ -z "${luks_line}" ] || [ "${wdt_line}" -ge "${luks_line}" ]; then
-    echo "ERROR: watchdog ordering violation (watchdog=${wdt_line:-none}, luks2=${luks_line:-none})" >&2
+wdt_line="$(grep -n "ipisd: watchdog active" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+cotes_line="$(grep -nE "ipisd: started [0-9]+ System Cotes" "${SERIAL_2}" | head -n 1 | cut -d: -f1)"
+if [ -z "${luks_line}" ] || [ -z "${wdt_line}" ] || [ -z "${cotes_line}" ] || \
+   [ "${luks_line}" -ge "${wdt_line}" ] || [ "${wdt_line}" -ge "${cotes_line}" ]; then
+    echo "ERROR: watchdog ordering violation (luks2=${luks_line:-none}, watchdog=${wdt_line:-none}, cotes=${cotes_line:-none})" >&2
     exit 1
 fi
 if grep -qE "allow-ephemeral-state|allow-unsynced-rtc|allow-software-key-custody|Kernel panic" "${SERIAL_2}"; then
